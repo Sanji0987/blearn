@@ -129,8 +129,29 @@ pub fn hash_fold_assignment(a: blearn.split.FoldAssignment) -> u64 {
     h
 }
 
-/// Hash a slice of `f64` values using rounded 1e-9 scaled integers (not used for tight tolerances;
-/// exact scalar checks are preferred where possible).
+/// Streaming SHA-256 digest (first 8 little-endian bytes as `u64`) over EVERY `f64` element
+/// (canonicalizing `-0.0` to `+0.0`) using a fixed 4 KiB stack buffer (zero heap allocation).
+pub fn sha256_f64_u64(xs: [f64]) -> u64 {
+    let h = std.crypto.Sha256.new()
+    let buf: [u8; 4096] = [0u8; 4096]
+    let pos: u64 = 0u64
+    for v in xs {
+        let bits = if v == 0.0 { 0u64 } else { v.to_bits() }
+        std.bytes.store_u64_le_slice(mut buf, pos, bits)
+        pos += 8u64
+        if pos == 4096u64 {
+            h.update(buf)
+            pos = 0u64
+        }
+    }
+    if pos > 0u64 {
+        h.update(buf[0u64..pos])
+    }
+    let dig = h.finish()
+    std.bytes.load_u64_le(dig, 0u64)
+}
+
+/// Deterministic weighted sum over a slice of `f64` values (for small vectors such as column stats).
 @overflow(wrap)
 pub fn sum_weighted_f64(xs: [f64]) -> f64 {
     let s = 0.0

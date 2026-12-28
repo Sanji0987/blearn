@@ -1,6 +1,10 @@
 namespace bench.core
 
 /// Shared-dataset benchmark suite for `blearn.core` (representative + adversarial workloads).
+///
+/// Each verification check runs in its own lexical scope so verification outputs are dropped
+/// immediately (preventing artificial RSS inflation across workloads), and every matrix/vector
+/// output is verified bit-for-bit across 100% of elements via streaming SHA-256.
 pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std.sys.IoError } {
     let warmups: u64 = 3u64
     let runs: u64 = 15u64
@@ -25,9 +29,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     let sink: f64 = 0.0
 
     // 1. col_means_and_vars (100k x 40)
-    let (v_mu, v_vr) = blearn.core.col_means_and_vars(m.view(), 0u64)?
-    verify_scalars.push(bench.io.VerifyScalar { name: "cmv_mean_sum", value: bench.io.sum_weighted_f64(v_mu) })
-    verify_scalars.push(bench.io.VerifyScalar { name: "cmv_var_sum", value: bench.io.sum_weighted_f64(v_vr) })
+    {
+        let (v_mu, v_vr) = blearn.core.col_means_and_vars(m.view(), 0u64)?
+        verify_scalars.push(bench.io.VerifyScalar { name: "cmv_mean_sum", value: bench.io.sum_weighted_f64(v_mu) })
+        verify_scalars.push(bench.io.VerifyScalar { name: "cmv_var_sum", value: bench.io.sum_weighted_f64(v_vr) })
+    }
     let t_cmv = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -39,8 +45,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     workloads.push(bench.io.WorkloadResult { name: "col_means_and_vars_100kx40", trials_ms: move t_cmv })
 
     // 2. take_rows (80k from 100k x 40): allocating take_rows AND zero-alloc take_rows_into
-    let v_sub = m.take_rows(idx)?
-    verify_scalars.push(bench.io.VerifyScalar { name: "take_rows_check", value: bench.io.sum_weighted_f64(v_sub.data[0u64..4000u64]) })
+    {
+        let v_sub = m.take_rows(idx)?
+        verify_hashes.push(bench.io.VerifyHash { name: "take_rows_sha256", hash: bench.io.sha256_f64_u64(v_sub.data) })
+    }
     let t_take = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -51,20 +59,26 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     }
     workloads.push(bench.io.WorkloadResult { name: "take_rows_80kx40", trials_ms: move t_take })
 
-    let reuse_dst = blearn.core.Matrix.zeros(80000u64, 40u64)?
-    let t_take_into = Vec.with_capacity<f64>(runs)
-    for r in 0u64..(warmups + runs) {
-        let t0 = std.perf.now_ns()
+    {
+        let reuse_dst = blearn.core.Matrix.zeros(80000u64, 40u64)?
         m.view().take_rows_into(idx, mut reuse_dst)?
-        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-        sink += reuse_dst.data[0u64]
-        if r >= warmups { t_take_into.push(dt) }
+        verify_hashes.push(bench.io.VerifyHash { name: "take_rows_into_sha256", hash: bench.io.sha256_f64_u64(reuse_dst.data) })
+        let t_take_into = Vec.with_capacity<f64>(runs)
+        for r in 0u64..(warmups + runs) {
+            let t0 = std.perf.now_ns()
+            m.view().take_rows_into(idx, mut reuse_dst)?
+            let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            sink += reuse_dst.data[0u64]
+            if r >= warmups { t_take_into.push(dt) }
+        }
+        workloads.push(bench.io.WorkloadResult { name: "take_rows_into_80kx40", trials_ms: move t_take_into })
     }
-    workloads.push(bench.io.WorkloadResult { name: "take_rows_into_80kx40", trials_ms: move t_take_into })
 
     // 3. transpose (100k x 40)
-    let v_tr = m.transpose()?
-    verify_scalars.push(bench.io.VerifyScalar { name: "transpose_check", value: bench.io.sum_weighted_f64(v_tr.data[0u64..4000u64]) })
+    {
+        let v_tr = m.transpose()?
+        verify_hashes.push(bench.io.VerifyHash { name: "transpose_sha256", hash: bench.io.sha256_f64_u64(v_tr.data) })
+    }
     let t_tr = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -76,8 +90,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     workloads.push(bench.io.WorkloadResult { name: "transpose_100kx40", trials_ms: move t_tr })
 
     // 4. rankdata_average: normal, heavy ties, already sorted, reverse sorted
-    let v_rn = blearn.core.rankdata_average(v_norm)?
-    verify_scalars.push(bench.io.VerifyScalar { name: "rank_normal_check", value: bench.io.sum_weighted_f64(v_rn[0u64..2000u64]) })
+    {
+        let v_rn = blearn.core.rankdata_average(v_norm)?
+        verify_hashes.push(bench.io.VerifyHash { name: "rank_normal_sha256", hash: bench.io.sha256_f64_u64(v_rn) })
+    }
     let t_rn = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -88,8 +104,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     }
     workloads.push(bench.io.WorkloadResult { name: "rankdata_normal_100k", trials_ms: move t_rn })
 
-    let v_rt = blearn.core.rankdata_average(v_ties)?
-    verify_scalars.push(bench.io.VerifyScalar { name: "rank_ties_check", value: bench.io.sum_weighted_f64(v_rt[0u64..2000u64]) })
+    {
+        let v_rt = blearn.core.rankdata_average(v_ties)?
+        verify_hashes.push(bench.io.VerifyHash { name: "rank_ties_sha256", hash: bench.io.sha256_f64_u64(v_rt) })
+    }
     let t_rt = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -100,8 +118,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     }
     workloads.push(bench.io.WorkloadResult { name: "rankdata_heavy_ties_100k", trials_ms: move t_rt })
 
-    let v_rs = blearn.core.rankdata_average(v_sorted)?
-    verify_scalars.push(bench.io.VerifyScalar { name: "rank_sorted_check", value: bench.io.sum_weighted_f64(v_rs[0u64..2000u64]) })
+    {
+        let v_rs = blearn.core.rankdata_average(v_sorted)?
+        verify_hashes.push(bench.io.VerifyHash { name: "rank_sorted_sha256", hash: bench.io.sha256_f64_u64(v_rs) })
+    }
     let t_rs = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -112,8 +132,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     }
     workloads.push(bench.io.WorkloadResult { name: "rankdata_sorted_100k", trials_ms: move t_rs })
 
-    let v_rr = blearn.core.rankdata_average(v_rev)?
-    verify_scalars.push(bench.io.VerifyScalar { name: "rank_reversed_check", value: bench.io.sum_weighted_f64(v_rr[0u64..2000u64]) })
+    {
+        let v_rr = blearn.core.rankdata_average(v_rev)?
+        verify_hashes.push(bench.io.VerifyHash { name: "rank_reversed_sha256", hash: bench.io.sha256_f64_u64(v_rr) })
+    }
     let t_rr = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -125,8 +147,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     workloads.push(bench.io.WorkloadResult { name: "rankdata_reversed_100k", trials_ms: move t_rr })
 
     // 5. parse_csv_bytes: plain and adversarial quoted + CRLF
-    let v_cp = blearn.core.parse_csv_bytes(csv_plain, blearn.core.CsvOptions {})?
-    verify_scalars.push(bench.io.VerifyScalar { name: "csv_plain_check", value: bench.io.sum_weighted_f64(v_cp.data.data[0u64..2000u64]) })
+    {
+        let v_cp = blearn.core.parse_csv_bytes(csv_plain, blearn.core.CsvOptions {})?
+        verify_hashes.push(bench.io.VerifyHash { name: "csv_plain_sha256", hash: bench.io.sha256_f64_u64(v_cp.data.data) })
+    }
     let t_cp = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -137,8 +161,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
     }
     workloads.push(bench.io.WorkloadResult { name: "parse_csv_plain_100kx10", trials_ms: move t_cp })
 
-    let v_cq = blearn.core.parse_csv_bytes(csv_quoted, blearn.core.CsvOptions {})?
-    verify_scalars.push(bench.io.VerifyScalar { name: "csv_quoted_check", value: bench.io.sum_weighted_f64(v_cq.data.data[0u64..2000u64]) })
+    {
+        let v_cq = blearn.core.parse_csv_bytes(csv_quoted, blearn.core.CsvOptions {})?
+        verify_hashes.push(bench.io.VerifyHash { name: "csv_quoted_sha256", hash: bench.io.sha256_f64_u64(v_cq.data.data) })
+    }
     let t_cq = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
@@ -164,5 +190,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
         verify_hashes: move verify_hashes,
         workloads: move workloads,
     }
-    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    let out_json = std.json.encode(report)
+    std.sys.Stdio.write_out("${out_json}\n")?
 }

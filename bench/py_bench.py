@@ -3,6 +3,8 @@
 
 import argparse
 import csv
+import gc
+import hashlib
 import io
 import json
 import time
@@ -43,6 +45,19 @@ def sum_weighted_f64(arr: np.ndarray) -> float:
     return float(np.sum(flat * weights))
 
 
+def sha256_f64_u64(arr: np.ndarray) -> int:
+    """Streaming SHA-256 (first 8 LE bytes as u64) over 100% of elements (canonicalizing -0.0)."""
+    flat = np.ascontiguousarray(arr, dtype="<f8").ravel()
+    h = hashlib.sha256()
+    chunk = 8192
+    for start in range(0, len(flat), chunk):
+        sl = flat[start : start + chunk]
+        if np.any(sl == 0.0):
+            sl = sl + 0.0
+        h.update(memoryview(sl).cast("B"))
+    return int.from_bytes(h.digest()[:8], "little")
+
+
 def bench_trials(fn, warmups=3, runs=15):
     for _ in range(warmups):
         fn()
@@ -68,38 +83,53 @@ def run_core(data_dir: Path, warmups: int, runs: int):
     setup_ms = (time.perf_counter() - t0) * 1000.0
     after_load_rss = read_vm_hwm_kb()
 
-    mu, vr = np.mean(X, axis=0), np.var(X, axis=0, ddof=0)
-    sub = X[idx]
-    tr = np.ascontiguousarray(X.T)
-    rn = rankdata(v_norm, method="average")
-    rt = rankdata(v_ties, method="average")
-    rs = rankdata(v_sorted, method="average")
-    rr = rankdata(v_rev, method="average")
-    cp = np.loadtxt(io.StringIO(csv_plain), delimiter=",", skiprows=1)
-
     def parse_quoted():
         reader = csv.reader(io.StringIO(csv_quoted))
         next(reader)
         return np.fromiter((float(cell.strip()) for row in reader for cell in row), dtype=np.float64, count=1_000_000).reshape(100_000, 10)
 
-    cq = parse_quoted()
-
     def sklearn_cmv():
         z = np.zeros(40, dtype=np.float64)
         return _incremental_mean_and_var(X, z, z, z)
 
-    verify_scalars = [
-        {"name": "cmv_mean_sum", "value": sum_weighted_f64(mu)},
-        {"name": "cmv_var_sum", "value": sum_weighted_f64(vr)},
-        {"name": "take_rows_check", "value": sum_weighted_f64(sub.ravel()[:4000])},
-        {"name": "transpose_check", "value": sum_weighted_f64(tr.ravel()[:4000])},
-        {"name": "rank_normal_check", "value": sum_weighted_f64(rn[:2000])},
-        {"name": "rank_ties_check", "value": sum_weighted_f64(rt[:2000])},
-        {"name": "rank_sorted_check", "value": sum_weighted_f64(rs[:2000])},
-        {"name": "rank_reversed_check", "value": sum_weighted_f64(rr[:2000])},
-        {"name": "csv_plain_check", "value": sum_weighted_f64(cp.ravel()[:2000])},
-        {"name": "csv_quoted_check", "value": sum_weighted_f64(cq.ravel()[:2000])},
-    ]
+    # Verify each output across 100% of elements and immediately release it so verification
+    # arrays never accumulate in RAM across subsequent workloads.
+    verify_scalars = []
+    verify_hashes = []
+
+    mu, vr = np.mean(X, axis=0), np.var(X, axis=0, ddof=0)
+    verify_scalars.append({"name": "cmv_mean_sum", "value": sum_weighted_f64(mu)})
+    verify_scalars.append({"name": "cmv_var_sum", "value": sum_weighted_f64(vr)})
+    del mu, vr
+
+    sub = X[idx]
+    take_h = sha256_f64_u64(sub)
+    verify_hashes.append({"name": "take_rows_sha256", "hash": take_h})
+    verify_hashes.append({"name": "take_rows_into_sha256", "hash": take_h})
+    del sub
+
+    tr = np.ascontiguousarray(X.T)
+    verify_hashes.append({"name": "transpose_sha256", "hash": sha256_f64_u64(tr)})
+    del tr
+
+    for name, vec in [
+        ("rank_normal_sha256", v_norm),
+        ("rank_ties_sha256", v_ties),
+        ("rank_sorted_sha256", v_sorted),
+        ("rank_reversed_sha256", v_rev),
+    ]:
+        rk = rankdata(vec, method="average")
+        verify_hashes.append({"name": name, "hash": sha256_f64_u64(rk)})
+        del rk
+
+    cp = np.loadtxt(io.StringIO(csv_plain), delimiter=",", skiprows=1)
+    verify_hashes.append({"name": "csv_plain_sha256", "hash": sha256_f64_u64(cp)})
+    del cp
+
+    cq = parse_quoted()
+    verify_hashes.append({"name": "csv_quoted_sha256", "hash": sha256_f64_u64(cq)})
+    del cq
+    gc.collect()
 
     workloads = [
         {"name": "col_means_and_vars_100kx40", "trials_ms": bench_trials(lambda: (np.mean(X, axis=0), np.var(X, axis=0, ddof=0)), warmups, runs)},
@@ -123,7 +153,7 @@ def run_core(data_dir: Path, warmups: int, runs: int):
         "after_load_rss_kb": after_load_rss,
         "peak_rss_kb": read_vm_hwm_kb(),
         "verify_scalars": verify_scalars,
-        "verify_hashes": [],
+        "verify_hashes": verify_hashes,
         "workloads": workloads,
     }
 

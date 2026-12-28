@@ -2,6 +2,7 @@
 """Master reproducible benchmark runner: shared datasets, equivalence gate, statistics, and RSS breakdown."""
 
 import json
+import math
 import os
 import platform
 import subprocess
@@ -28,7 +29,10 @@ def verify_reports(b_rep, p_rep):
     assert set(b_sc.keys()) == set(p_sc.keys()), f"scalar key mismatch: {b_sc.keys()} vs {p_sc.keys()}"
     for k in b_sc:
         bv, pv = b_sc[k], p_sc[k]
-        if abs(bv - pv) > 1e-6 + 1e-8 * abs(pv):
+        # Reject NaN/Inf explicitly (IEEE-754 comparisons with NaN evaluate False and would bypass).
+        if not (isinstance(bv, (int, float)) and isinstance(pv, (int, float)) and math.isfinite(bv) and math.isfinite(pv)):
+            raise AssertionError(f"NON-FINITE EQUIVALENCE FAILURE on {b_rep['suite']}.{k}: blood={bv} vs python={pv}")
+        if abs(bv - pv) > 1e-12 + 1e-10 * abs(pv):
             raise AssertionError(f"EQUIVALENCE FAILED on {b_rep['suite']}.{k}: blood={bv} vs python={pv}")
 
     b_hs = {x["name"]: x["hash"] for x in b_rep["verify_hashes"]}

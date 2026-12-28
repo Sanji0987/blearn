@@ -2,6 +2,7 @@
 """Randomized differential verifier: 1,000+ cases comparing blearn (--release) vs live sklearn/NumPy/SciPy."""
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -11,8 +12,19 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score, r
 from sklearn.model_selection import GroupKFold, KFold, LeaveOneGroupOut, StratifiedKFold
 
 
-def close(a, b, atol=1e-9, rtol=1e-9):
+def close(a, b, atol=1e-12, rtol=1e-10):
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return False
     return abs(a - b) <= atol + rtol * abs(b)
+
+
+def close_scale_aware(a, b, rtol=1e-10, zero_atol=1e-12):
+    """Strict scale-aware comparator: rejects NaN/Inf and uses pure relative tolerance when b != 0."""
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return False
+    if b == 0.0:
+        return abs(a) <= zero_atol
+    return abs(a - b) <= rtol * abs(b)
 
 
 def main():
@@ -98,6 +110,12 @@ def main():
         sw = None
         if i % 2 == 1:
             sw = rng.uniform(0.1, 4.0, size=n)
+            if i % 20 == 1:
+                sw = sw * 1e200  # extreme large weights (must match sklearn without NaN)
+            elif i % 20 == 3:
+                sw = sw * 1e-200  # extreme small weights (must match sklearn without NaN)
+            elif i % 20 == 5:
+                sw = np.where(yt == hi, sw * 1e200, sw * 1e-200)  # mixed-scale weights
             if n >= 6:
                 sw[2] = 0.0  # keep indices 0,1 positive-weighted so both classes survive
         max_fpr = None if i % 3 != 0 else float(rng.choice([0.1, 0.25, 0.5, 0.8, 1.0]))
@@ -204,28 +222,33 @@ def main():
     subprocess.run([str(tmp / "diff_runner")], cwd=root, check=True)
     res = json.loads((tmp / "diff_results.json").read_text(encoding="utf-8"))
 
-    # Verify all 1,080 cases against live Python NumPy / SciPy / scikit-learn
+    # Verify all 1,080 cases against live Python NumPy / SciPy / scikit-learn with scale-aware checks
     for i, (sc, got) in enumerate(zip(stats_cases, res["stats_out"])):
         x = np.array(sc["x"], dtype=np.float64)
         ddof = sc["ddof"]
-        assert close(got["mean"], float(np.mean(x)), atol=1e-10, rtol=1e-10), f"stats[{i}] mean"
-        assert close(got["var"], float(np.var(x, ddof=ddof)), atol=1e-6, rtol=1e-9), f"stats[{i}] var"
-        assert close(got["std"], float(np.std(x, ddof=ddof)), atol=1e-6, rtol=1e-9), f"stats[{i}] std"
+        want_mean = float(np.mean(x))
+        want_var = float(np.var(x, ddof=ddof))
+        want_std = float(np.std(x, ddof=ddof))
+        x_scale = float(np.max(np.abs(x))) if len(x) else 1.0
+        # Mean can suffer small cancellation around 0 relative to x_scale; var/std use strict relative error!
+        assert close(got["mean"], want_mean, atol=1e-12 * max(x_scale, 1e-300), rtol=1e-11), f"stats[{i}] mean"
+        assert close_scale_aware(got["var"], want_var, rtol=1e-9, zero_atol=1e-12 * x_scale * x_scale), f"stats[{i}] var: {got['var']} vs {want_var}"
+        assert close_scale_aware(got["std"], want_std, rtol=1e-9, zero_atol=1e-12 * x_scale), f"stats[{i}] std: {got['std']} vs {want_std}"
         want_qs = np.quantile(x, sc["qs"], method="linear")
         for j, (gq, wq) in enumerate(zip(got["qs"], want_qs)):
-            assert close(gq, float(wq), atol=1e-10, rtol=1e-10), f"stats[{i}] q[{j}]"
+            assert close_scale_aware(gq, float(wq), rtol=1e-11, zero_atol=1e-12 * x_scale), f"stats[{i}] q[{j}]"
         assert got["argsort"] == np.argsort(x, kind="stable").tolist(), f"stats[{i}] argsort"
         want_rk = rankdata(x, method="average")
         for j, (gr, wr) in enumerate(zip(got["ranks"], want_rk)):
-            assert close(gr, float(wr), atol=1e-12, rtol=1e-12), f"stats[{i}] rank[{j}]"
+            assert close_scale_aware(gr, float(wr), rtol=1e-12), f"stats[{i}] rank[{j}]"
 
     for i, (rc, got) in enumerate(zip(reg_cases, res["reg_out"])):
         yt = np.array(rc["y_true"], dtype=np.float64)
         yp = np.array(rc["y_pred"], dtype=np.float64)
         sw = None if rc["sample_weight"] is None else np.array(rc["sample_weight"], dtype=np.float64)
-        assert close(got["r2"], float(r2_score(yt, yp, sample_weight=sw)), atol=1e-8, rtol=1e-8), f"reg[{i}] r2"
-        assert close(got["mse"], float(mean_squared_error(yt, yp, sample_weight=sw)), atol=1e-8, rtol=1e-8), f"reg[{i}] mse"
-        assert close(got["mae"], float(mean_absolute_error(yt, yp, sample_weight=sw)), atol=1e-8, rtol=1e-8), f"reg[{i}] mae"
+        assert close(got["r2"], float(r2_score(yt, yp, sample_weight=sw)), atol=1e-10, rtol=1e-10), f"reg[{i}] r2"
+        assert close_scale_aware(got["mse"], float(mean_squared_error(yt, yp, sample_weight=sw)), rtol=1e-10), f"reg[{i}] mse"
+        assert close_scale_aware(got["mae"], float(mean_absolute_error(yt, yp, sample_weight=sw)), rtol=1e-10), f"reg[{i}] mae"
 
     for i, (mc, got) in enumerate(zip(multi_reg_cases, res["multi_reg_out"])):
         yt = np.array(mc["y_true"], dtype=np.float64).reshape(mc["rows"], mc["cols"])
@@ -233,37 +256,37 @@ def main():
         sw = None if mc["sample_weight"] is None else np.array(mc["sample_weight"], dtype=np.float64)
         want_raw = r2_score(yt, yp, sample_weight=sw, multioutput="raw_values")
         for j, (gr, wr) in enumerate(zip(got["r2_raw"], want_raw)):
-            assert close(gr, float(wr), atol=1e-8, rtol=1e-8), f"multi_reg[{i}] r2_raw[{j}]"
-        assert close(got["r2_uniform"], float(r2_score(yt, yp, sample_weight=sw, multioutput="uniform_average")), atol=1e-8, rtol=1e-8)
-        assert close(got["r2_var_weighted"], float(r2_score(yt, yp, sample_weight=sw, multioutput="variance_weighted")), atol=1e-8, rtol=1e-8)
-        assert close(got["mse_uniform"], float(mean_squared_error(yt, yp, sample_weight=sw)), atol=1e-8, rtol=1e-8)
-        assert close(got["mae_uniform"], float(mean_absolute_error(yt, yp, sample_weight=sw)), atol=1e-8, rtol=1e-8)
+            assert close(gr, float(wr), atol=1e-10, rtol=1e-10), f"multi_reg[{i}] r2_raw[{j}]"
+        assert close(got["r2_uniform"], float(r2_score(yt, yp, sample_weight=sw, multioutput="uniform_average")), atol=1e-10, rtol=1e-10)
+        assert close(got["r2_var_weighted"], float(r2_score(yt, yp, sample_weight=sw, multioutput="variance_weighted")), atol=1e-10, rtol=1e-10)
+        assert close_scale_aware(got["mse_uniform"], float(mean_squared_error(yt, yp, sample_weight=sw)), rtol=1e-10)
+        assert close_scale_aware(got["mae_uniform"], float(mean_absolute_error(yt, yp, sample_weight=sw)), rtol=1e-10)
 
     for i, (oc, got) in enumerate(zip(roc_cases, res["roc_out"])):
         yt = np.array(oc["y_true"], dtype=np.int64)
         ys = np.array(oc["y_score"], dtype=np.float64)
         sw = None if oc["sample_weight"] is None else np.array(oc["sample_weight"], dtype=np.float64)
-        assert close(got["auc"], float(roc_auc_score(yt, ys, sample_weight=sw)), atol=1e-10, rtol=1e-10), f"roc[{i}] auc"
+        assert close(got["auc"], float(roc_auc_score(yt, ys, sample_weight=sw)), atol=1e-12, rtol=1e-12), f"roc[{i}] auc"
         if oc["max_fpr"] is not None:
             want_p = float(roc_auc_score(yt, ys, sample_weight=sw, max_fpr=oc["max_fpr"]))
-            assert close(got["partial_auc"], want_p, atol=1e-9, rtol=1e-9), f"roc[{i}] partial"
+            assert close(got["partial_auc"], want_p, atol=1e-10, rtol=1e-10), f"roc[{i}] partial"
 
     for i, (mc, got) in enumerate(zip(multi_roc_cases, res["multi_roc_out"])):
         yt = np.array(mc["y_true"], dtype=np.int64)
         ys = np.array(mc["y_score"], dtype=np.float64).reshape(mc["rows"], mc["cols"])
         sw = None if mc["sample_weight"] is None else np.array(mc["sample_weight"], dtype=np.float64)
-        assert close(got["ovr_macro"], float(roc_auc_score(yt, ys, multi_class="ovr", average="macro", sample_weight=sw)), atol=1e-9, rtol=1e-9)
-        assert close(got["ovr_weighted"], float(roc_auc_score(yt, ys, multi_class="ovr", average="weighted", sample_weight=sw)), atol=1e-9, rtol=1e-9)
-        assert close(got["ovr_micro"], float(roc_auc_score(yt, ys, multi_class="ovr", average="micro", sample_weight=sw)), atol=1e-9, rtol=1e-9)
+        assert close(got["ovr_macro"], float(roc_auc_score(yt, ys, multi_class="ovr", average="macro", sample_weight=sw)), atol=1e-11, rtol=1e-11)
+        assert close(got["ovr_weighted"], float(roc_auc_score(yt, ys, multi_class="ovr", average="weighted", sample_weight=sw)), atol=1e-11, rtol=1e-11)
+        assert close(got["ovr_micro"], float(roc_auc_score(yt, ys, multi_class="ovr", average="micro", sample_weight=sw)), atol=1e-11, rtol=1e-11)
         if sw is None:
-            assert close(got["ovo_macro"], float(roc_auc_score(yt, ys, multi_class="ovo", average="macro")), atol=1e-9, rtol=1e-9)
-            assert close(got["ovo_weighted"], float(roc_auc_score(yt, ys, multi_class="ovo", average="weighted")), atol=1e-9, rtol=1e-9)
+            assert close(got["ovo_macro"], float(roc_auc_score(yt, ys, multi_class="ovo", average="macro")), atol=1e-11, rtol=1e-11)
+            assert close(got["ovo_weighted"], float(roc_auc_score(yt, ys, multi_class="ovo", average="weighted")), atol=1e-11, rtol=1e-11)
 
     for i, (cc, got) in enumerate(zip(corr_cases, res["corr_out"])):
         x = np.array(cc["x"], dtype=np.float64)
         y = np.array(cc["y"], dtype=np.float64)
-        assert close(got["pearson"], float(pearsonr(x, y).statistic), atol=1e-10, rtol=1e-10), f"corr[{i}] pearson"
-        assert close(got["spearman"], float(spearmanr(x, y).statistic), atol=1e-10, rtol=1e-10), f"corr[{i}] spearman"
+        assert close(got["pearson"], float(pearsonr(x, y).statistic), atol=1e-11, rtol=1e-11), f"corr[{i}] pearson"
+        assert close(got["spearman"], float(spearmanr(x, y).statistic), atol=1e-11, rtol=1e-11), f"corr[{i}] spearman"
 
     for i, (sp, got) in enumerate(zip(split_cases, res["split_out"])):
         n = sp["n_samples"]
