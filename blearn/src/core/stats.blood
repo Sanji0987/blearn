@@ -135,6 +135,14 @@ priv fn sum_sq_dev_simd(xs: [f64], mu: f64) -> f64 {
 priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
     check_finite_slice(xs)?
     let n = xs.len()
+    let x0 = xs[0u64]
+    let all_eq = true
+    for i in 1u64..n {
+        if xs[i] != x0 { all_eq = false }
+    }
+    if all_eq {
+        return 0.0
+    }
     let n_f = n.to_f64()
     let pre = if max_abs_slice(xs) > 1e307 { 0.25 } else { 1.0 }
 

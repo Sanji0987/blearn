@@ -1,0 +1,254 @@
+namespace bench.diff
+
+// Batch differential verification runner: reads JSON cases from `bench/tmp/diff_cases.json`,
+// evaluates them with `blearn` (`--release`), and writes `bench/tmp/diff_results.json` for
+// comparison against live Python `scikit-learn`, `NumPy`, and `SciPy`.
+
+@derive(std.Json)
+priv struct StatsCase {
+    pub x: Vec<f64>
+    pub ddof: u64
+    pub qs: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct StatsOut {
+    pub mean: f64
+    pub var: f64
+    pub std: f64
+    pub qs: Vec<f64>
+    pub argsort: Vec<u64>
+    pub ranks: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct RegCase {
+    pub y_true: Vec<f64>
+    pub y_pred: Vec<f64>
+    pub sample_weight: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+priv struct RegOut {
+    pub r2: f64
+    pub mse: f64
+    pub mae: f64
+}
+
+@derive(std.Json)
+priv struct MultiRegCase {
+    pub rows: u64
+    pub cols: u64
+    pub y_true: Vec<f64>
+    pub y_pred: Vec<f64>
+    pub sample_weight: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+priv struct MultiRegOut {
+    pub r2_raw: Vec<f64>
+    pub r2_uniform: f64
+    pub r2_var_weighted: f64
+    pub mse_uniform: f64
+    pub mae_uniform: f64
+}
+
+@derive(std.Json)
+priv struct RocCase {
+    pub y_true: Vec<i64>
+    pub y_score: Vec<f64>
+    pub sample_weight: Option<Vec<f64>>
+    pub max_fpr: Option<f64>
+}
+
+@derive(std.Json)
+priv struct RocOut {
+    pub auc: f64
+    pub partial_auc: Option<f64>
+}
+
+@derive(std.Json)
+priv struct MultiRocCase {
+    pub rows: u64
+    pub cols: u64
+    pub y_true: Vec<i64>
+    pub y_score: Vec<f64>
+    pub sample_weight: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+priv struct MultiRocOut {
+    pub ovr_macro: f64
+    pub ovr_weighted: f64
+    pub ovr_micro: f64
+    pub ovo_macro: Option<f64>
+    pub ovo_weighted: Option<f64>
+}
+
+@derive(std.Json)
+priv struct CorrCase {
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct CorrOut {
+    pub pearson: f64
+    pub spearman: f64
+}
+
+@derive(std.Json)
+priv struct SplitCase {
+    pub kind: str
+    pub n_samples: u64
+    pub n_splits: u64
+    pub labels: Vec<i64>
+}
+
+@derive(std.Json)
+priv struct SplitOut {
+    pub fold_of: Vec<u32>
+}
+
+@derive(std.Json)
+priv struct DiffInput {
+    pub stats_cases: Vec<StatsCase>
+    pub reg_cases: Vec<RegCase>
+    pub multi_reg_cases: Vec<MultiRegCase>
+    pub roc_cases: Vec<RocCase>
+    pub multi_roc_cases: Vec<MultiRocCase>
+    pub corr_cases: Vec<CorrCase>
+    pub split_cases: Vec<SplitCase>
+}
+
+@derive(std.Json)
+priv struct DiffOutput {
+    pub stats_out: Vec<StatsOut>
+    pub reg_out: Vec<RegOut>
+    pub multi_reg_out: Vec<MultiRegOut>
+    pub roc_out: Vec<RocOut>
+    pub multi_roc_out: Vec<MultiRocOut>
+    pub corr_out: Vec<CorrOut>
+    pub split_out: Vec<SplitOut>
+}
+
+pub fn main() needs { std.sys.Fs } fails { blearn.core.Error, std.sys.IoError, std.json.Bad } {
+    let raw = std.sys.Fs.read("bench/tmp/diff_cases.json")?
+    let inp = std.json.decode_bytes<DiffInput>(raw)?
+
+    let stats_out = Vec.with_capacity<StatsOut>(inp.stats_cases.len())
+    for sc in inp.stats_cases {
+        stats_out.push(StatsOut {
+            mean: blearn.core.mean(sc.x)?,
+            var: blearn.core.variance(sc.x, sc.ddof)?,
+            std: blearn.core.std_dev(sc.x, sc.ddof)?,
+            qs: blearn.core.quantiles(sc.x, sc.qs)?,
+            argsort: blearn.core.argsort_f64(sc.x)?,
+            ranks: blearn.core.rankdata_average(sc.x)?,
+        })
+    }
+
+    let reg_out = Vec.with_capacity<RegOut>(inp.reg_cases.len())
+    for rc in inp.reg_cases {
+        if rc.sample_weight is .Some(sw) {
+            reg_out.push(RegOut {
+                r2: blearn.metrics.r2_score_weighted(rc.y_true, rc.y_pred, sw, blearn.metrics.R2Options {})?,
+                mse: blearn.metrics.mean_squared_error_weighted(rc.y_true, rc.y_pred, sw)?,
+                mae: blearn.metrics.mean_absolute_error_weighted(rc.y_true, rc.y_pred, sw)?,
+            })
+        } else {
+            reg_out.push(RegOut {
+                r2: blearn.metrics.r2_score(rc.y_true, rc.y_pred)?,
+                mse: blearn.metrics.mean_squared_error(rc.y_true, rc.y_pred)?,
+                mae: blearn.metrics.mean_absolute_error(rc.y_true, rc.y_pred)?,
+            })
+        }
+    }
+
+    let multi_reg_out = Vec.with_capacity<MultiRegOut>(inp.multi_reg_cases.len())
+    for mc in inp.multi_reg_cases {
+        let yt = blearn.core.MatView.from_slice(mc.rows, mc.cols, mc.y_true)?
+        let yp = blearn.core.MatView.from_slice(mc.rows, mc.cols, mc.y_pred)?
+        let sw_opt: Option<[f64]> = if mc.sample_weight is .Some(sw) { .Some(sw) } else { .None }
+        multi_reg_out.push(MultiRegOut {
+            r2_raw: blearn.metrics.r2_score_multi_raw(yt, yp, sw_opt, blearn.metrics.R2Options {})?,
+            r2_uniform: blearn.metrics.r2_score_multi(yt, yp, sw_opt, .UniformAverage, blearn.metrics.R2Options {})?,
+            r2_var_weighted: blearn.metrics.r2_score_multi(yt, yp, sw_opt, .VarianceWeighted, blearn.metrics.R2Options {})?,
+            mse_uniform: blearn.metrics.mean_squared_error_multi(yt, yp, sw_opt)?,
+            mae_uniform: blearn.metrics.mean_absolute_error_multi(yt, yp, sw_opt)?,
+        })
+    }
+
+    let roc_out = Vec.with_capacity<RocOut>(inp.roc_cases.len())
+    for oc in inp.roc_cases {
+        let sw_opt: Option<[f64]> = if oc.sample_weight is .Some(sw) { .Some(sw) } else { .None }
+        let auc = match sw_opt {
+            .None => blearn.metrics.roc_auc_score(oc.y_true, oc.y_score)?
+            .Some(sw) => blearn.metrics.roc_auc_score_weighted(oc.y_true, oc.y_score, sw)?
+        }
+        let pauc: Option<f64> = if oc.max_fpr is .Some(mfpr) {
+            .Some(blearn.metrics.roc_auc_score_partial(oc.y_true, oc.y_score, mfpr, sw_opt)?)
+        } else {
+            .None
+        }
+        roc_out.push(RocOut { auc, partial_auc: pauc })
+    }
+
+    let multi_roc_out = Vec.with_capacity<MultiRocOut>(inp.multi_roc_cases.len())
+    for mc in inp.multi_roc_cases {
+        let scores = blearn.core.MatView.from_slice(mc.rows, mc.cols, mc.y_score)?
+        let sw_opt: Option<[f64]> = if mc.sample_weight is .Some(sw) { .Some(sw) } else { .None }
+        let ovo_m: Option<f64> = if sw_opt is .None {
+            .Some(blearn.metrics.roc_auc_score_multiclass(mc.y_true, scores, .Ovo, .Macro, .None)?)
+        } else {
+            .None
+        }
+        let ovo_w: Option<f64> = if sw_opt is .None {
+            .Some(blearn.metrics.roc_auc_score_multiclass(mc.y_true, scores, .Ovo, .Weighted, .None)?)
+        } else {
+            .None
+        }
+        multi_roc_out.push(MultiRocOut {
+            ovr_macro: blearn.metrics.roc_auc_score_multiclass(mc.y_true, scores, .Ovr, .Macro, sw_opt)?,
+            ovr_weighted: blearn.metrics.roc_auc_score_multiclass(mc.y_true, scores, .Ovr, .Weighted, sw_opt)?,
+            ovr_micro: blearn.metrics.roc_auc_score_multiclass(mc.y_true, scores, .Ovr, .Micro, sw_opt)?,
+            ovo_macro: ovo_m,
+            ovo_weighted: ovo_w,
+        })
+    }
+
+    let corr_out = Vec.with_capacity<CorrOut>(inp.corr_cases.len())
+    for cc in inp.corr_cases {
+        corr_out.push(CorrOut {
+            pearson: blearn.metrics.pearsonr(cc.x, cc.y)?,
+            spearman: blearn.metrics.spearmanr(cc.x, cc.y)?,
+        })
+    }
+
+    let split_out = Vec.with_capacity<SplitOut>(inp.split_cases.len())
+    for sp in inp.split_cases {
+        let assign = if sp.kind == "kfold" {
+            blearn.split.KFold { n_splits: sp.n_splits }.assign(sp.n_samples)?
+        } else if sp.kind == "stratified" {
+            blearn.split.StratifiedKFold { n_splits: sp.n_splits }.assign(sp.labels)?
+        } else if sp.kind == "group" {
+            blearn.split.GroupKFold { n_splits: sp.n_splits }.assign(sp.labels)?
+        } else {
+            blearn.split.LeaveOneGroupOut {}.assign(sp.labels)?
+        }
+        split_out.push(SplitOut { fold_of: assign.fold_of })
+    }
+
+    let out = DiffOutput {
+        stats_out: move stats_out,
+        reg_out: move reg_out,
+        multi_reg_out: move multi_reg_out,
+        roc_out: move roc_out,
+        multi_roc_out: move multi_roc_out,
+        corr_out: move corr_out,
+        split_out: move split_out,
+    }
+    let encoded = std.json.encode(out)
+    let encoded_bytes: [u8] = encoded
+    std.sys.Fs.write("bench/tmp/diff_results.json", encoded_bytes.to_vec())?
+}

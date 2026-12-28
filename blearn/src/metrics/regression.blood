@@ -64,6 +64,20 @@ priv fn r2_unweighted_scaled(
 
     let n = y_true.len()
     let n_f = n.to_f64()
+
+    // Exact constant-target check avoids 1-ULP rounding in mean(y_true) creating spurious SS_tot.
+    let all_eq_t = true
+    let first_t = y_true[0u64]
+    let max_r_raw = 0.0
+    for i in 0u64..n {
+        if y_true[i] != first_t { all_eq_t = false }
+        let dr = (y_true[i] - y_pred[i]).abs()
+        if dr > max_r_raw { max_r_raw = dr }
+    }
+    if all_eq_t {
+        return (r2_zero_denom(max_r_raw, force_finite), 0.0)
+    }
+
     let max_t = blearn.core.max_abs_slice(y_true)
     let max_p = blearn.core.max_abs_slice(y_pred)
     let pre = if max_t > 1e307 || max_p > 1e307 { 0.25 } else { 1.0 }
@@ -187,6 +201,27 @@ priv fn r2_weighted_core(
     blearn.core.check_finite_slice(y_pred)?
     let w_sum = validate_sample_weight(sample_weight, n)?
 
+    // Exact constant-target check across active (w > 0) samples prevents weighted-mean ULP drift.
+    let has_active = false
+    let first_t = 0.0
+    let all_eq_t = true
+    let max_r_active = 0.0
+    for i in 0u64..n {
+        if sample_weight[i] > 0.0 {
+            if !has_active {
+                first_t = y_true[i]
+                has_active = true
+            } else if y_true[i] != first_t {
+                all_eq_t = false
+            }
+            let dr = (y_true[i] - y_pred[i]).abs()
+            if dr > max_r_active { max_r_active = dr }
+        }
+    }
+    if all_eq_t {
+        return (r2_zero_denom(max_r_active, force_finite), 0.0)
+    }
+
     let max_t = blearn.core.max_abs_slice(y_true)
     let max_p = blearn.core.max_abs_slice(y_pred)
     let pre = if max_t > 1e307 || max_p > 1e307 { 0.25 } else { 1.0 }
@@ -218,16 +253,18 @@ priv fn r2_weighted_core(
 
     let ss_tot_u = 0.0
     let sum_dev_u = 0.0
+    let wn_sum = 0.0
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
             let wn = w / w_sum
             let dt = (y_true[i] * pre - mu_s) / scale_t
+            wn_sum += wn
             sum_dev_u += wn * dt
             ss_tot_u = std.f64.fma(wn * dt, dt, ss_tot_u)
         }
     }
-    let denom_u = ss_tot_u - sum_dev_u * sum_dev_u
+    let denom_u = ss_tot_u - (sum_dev_u * sum_dev_u) / wn_sum
     let true_scale_t = scale_t / pre
     let raw_denom = denom_u * w_sum * true_scale_t * true_scale_t
     if denom_u <= 0.0 {

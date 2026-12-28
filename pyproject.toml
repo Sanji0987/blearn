@@ -1,0 +1,10 @@
+[project]
+name = "blearn-oracle"
+version = "0.1.0"
+description = "Pinned Python oracle and benchmark verification environment for blearn"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy==2.5.5",
+    "scipy==1.18.1",
+    "scikit-learn==1.10.0",
+]
