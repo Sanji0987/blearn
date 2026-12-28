@@ -1,0 +1,176 @@
+namespace blearn.metrics
+
+@derive(std.Json)
+priv struct R2Fixture {
+    pub name: str
+    pub y_true: Vec<f64>
+    pub y_pred: Vec<f64>
+    pub r2: f64
+    pub mse: f64
+    pub mae: f64
+}
+
+@derive(std.Json)
+priv struct RocFixture {
+    pub name: str
+    pub y_true: Vec<u64>
+    pub y_score: Vec<f64>
+    pub roc_auc: f64
+}
+
+@derive(std.Json)
+priv struct CorrFixture {
+    pub name: str
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+    pub spearmanr: f64
+    pub pearsonr: f64
+}
+
+@derive(std.Json)
+priv struct MetricsFixtures {
+    pub r2_cases: Vec<R2Fixture>
+    pub roc_cases: Vec<RocFixture>
+    pub corr_cases: Vec<CorrFixture>
+}
+
+priv fn approx_eq(got: f64, want: f64, atol: f64, rtol: f64) -> bool {
+    (got - want).abs() <= atol + rtol * want.abs()
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1A: Ground-truth fixture parity against scikit-learn and SciPy
+// ---------------------------------------------------------------------------
+
+test "metrics fixtures match scikit-learn and SciPy" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/metrics.json")?
+        let fx = std.json.decode_bytes<MetricsFixtures>(raw)?
+
+        for rc in fx.r2_cases {
+            let got_r2 = r2_score(rc.y_true, rc.y_pred)?
+            let got_mse = mean_squared_error(rc.y_true, rc.y_pred)?
+            let got_mae = mean_absolute_error(rc.y_true, rc.y_pred)?
+            assert approx_eq(got_r2, rc.r2, 1e-10, 1e-10)
+            assert approx_eq(got_mse, rc.mse, 1e-10, 1e-10)
+            assert approx_eq(got_mae, rc.mae, 1e-10, 1e-10)
+        }
+
+        for oc in fx.roc_cases {
+            let got_auc = roc_auc_score(oc.y_true, oc.y_score)?
+            assert approx_eq(got_auc, oc.roc_auc, 1e-12, 1e-12)
+        }
+
+        for cc in fx.corr_cases {
+            let got_sp = spearmanr(cc.x, cc.y)?
+            let got_pe = pearsonr(cc.x, cc.y)?
+            assert approx_eq(got_sp, cc.spearmanr, 1e-10, 1e-10)
+            assert approx_eq(got_pe, cc.pearsonr, 1e-10, 1e-10)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1B: Error handling & edge cases
+// ---------------------------------------------------------------------------
+
+test "metrics reject bad lengths, single-class labels, constant correlations, and NaNs" {
+    assert (try r2_score([1.0], [1.0])) is .Err(.BadOption)
+    assert (try r2_score([1.0, 2.0], [1.0])) is .Err(.Shape { expected: 2u64, actual: 1u64 })
+    assert (try r2_score([1.0, std.f64.NAN], [1.0, 2.0])) is .Err(.NonFinite { index: 1u64 })
+
+    // Single-class y_true and non-binary labels
+    assert (try roc_auc_score([0u64, 0u64, 0u64], [0.1, 0.2, 0.3])) is .Err(.BadOption)
+    assert (try roc_auc_score([1u64, 1u64], [0.5, 0.9])) is .Err(.BadOption)
+    assert (try roc_auc_score([0u64, 2u64], [0.1, 0.9])) is .Err(.BadOption)
+    assert (try roc_auc_score([0u64, 1u64], [0.1, std.f64.INFINITY])) is .Err(.NonFinite { index: 1u64 })
+
+    // Constant inputs for spearmanr / pearsonr fail cleanly instead of returning NaN
+    assert (try spearmanr([5.0, 5.0, 5.0], [1.0, 2.0, 3.0])) is .Err(.BadOption)
+    assert (try pearsonr([1.0, 2.0, 3.0], [2.0, 2.0, 2.0])) is .Err(.BadOption)
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1C: Property-based tests via std.Tape
+// ---------------------------------------------------------------------------
+
+test "r2_score invariants: identity == 1, mean predictor == 0, upper-bounded by 1" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(2u64, 64u64)
+    let y_true = Vec.with_capacity<f64>(n)
+    let y_pred = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        y_true.push(t.int_span(-100i64, 100i64).to_f64() * 0.25)
+        y_pred.push(t.int_span(-100i64, 100i64).to_f64() * 0.25)
+    }
+
+    assert approx_eq(r2_score(y_true, y_true)?, 1.0, 1e-12, 1e-12)
+    let score = r2_score(y_true, y_pred)?
+    assert score.is_finite()
+    assert score <= 1.0 + 1e-12
+
+    // If y_true has non-zero variance, predicting the exact mean gives R² == 0.
+    let mu = blearn.core.mean(y_true)?
+    if blearn.core.variance(y_true, 0u64)? > 1e-9 {
+        let mean_pred = Vec.filled<f64>(n, mu)
+        assert approx_eq(r2_score(y_true, mean_pred)?, 0.0, 1e-10, 1e-10)
+    }
+}
+
+test "roc_auc_score invariants: bounds, inversion, and monotone score invariance" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(4u64, 64u64)
+    let y = Vec.with_capacity<u64>(n)
+    let y_inv = Vec.with_capacity<u64>(n)
+    let scores = Vec.with_capacity<f64>(n)
+    let scaled = Vec.with_capacity<f64>(n)
+
+    // Guarantee both classes appear at least once
+    y.push(0u64)
+    y_inv.push(1u64)
+    y.push(1u64)
+    y_inv.push(0u64)
+    for _ in 2u64..n {
+        let lbl = if t.bool() { 1u64 } else { 0u64 }
+        y.push(lbl)
+        y_inv.push(1u64 - lbl)
+    }
+    for _ in 0u64..n {
+        let s = t.int_span(-20i64, 20i64).to_f64() * 0.5
+        scores.push(s)
+        scaled.push(3.5 * s + 10.0)
+    }
+
+    let auc = roc_auc_score(y, scores)?
+    assert auc >= 0.0 && auc <= 1.0
+    assert approx_eq(roc_auc_score(y, scaled)?, auc, 1e-12, 1e-12)
+    assert approx_eq(roc_auc_score(y_inv, scores)?, 1.0 - auc, 1e-12, 1e-12)
+}
+
+test "spearmanr invariants: symmetry, bounds, self == 1, negation == -1, affine invariance" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(4u64, 64u64)
+    let x = Vec.with_capacity<f64>(n)
+    let y = Vec.with_capacity<f64>(n)
+    let x_aff = Vec.with_capacity<f64>(n)
+    let x_neg = Vec.with_capacity<f64>(n)
+
+    for _ in 0u64..n {
+        let xv = t.int_span(-25i64, 25i64).to_f64()
+        let yv = t.int_span(-25i64, 25i64).to_f64()
+        x.push(xv)
+        y.push(yv)
+        x_aff.push(2.0 * xv + 7.5)
+        x_neg.push(-xv)
+    }
+    // Ensure non-constant x and y
+    x[0u64] = x[0u64] + 100.0
+    x_aff[0u64] = 2.0 * x[0u64] + 7.5
+    x_neg[0u64] = -x[0u64]
+    y[0u64] = y[0u64] - 100.0
+
+    let rho_xy = spearmanr(x, y)?
+    let rho_yx = spearmanr(y, x)?
+    assert rho_xy >= -1.0 && rho_xy <= 1.0
+    assert approx_eq(rho_xy, rho_yx, 1e-12, 1e-12)
+    assert approx_eq(spearmanr(x, x)?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(spearmanr(x, x_neg)?, -1.0, 1e-12, 1e-12)
+    assert approx_eq(spearmanr(x_aff, y)?, rho_xy, 1e-12, 1e-12)
+}

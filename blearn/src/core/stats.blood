@@ -268,24 +268,36 @@ pub fn quantiles(xs: [f64], qs: [f64]) -> Vec<f64> fails { Error } {
     out
 }
 
-priv fn sort_val_idx(xs: [f64]) -> Vec<ValIdx> fails { Error } {
+priv fn sort_val_idx(xs: [f64], stable_ties: bool) -> Vec<ValIdx> fails { Error } {
     check_finite_slice(xs)?
     let n = xs.len()
     let pairs = Vec.with_capacity<ValIdx>(n)
     for i in 0u64..n {
         pairs.push(ValIdx { val: xs[i], idx: i })
     }
-    pairs.sort_unstable_by { a, b =>
-        if a.val < b.val {
-            .Less
-        } else if a.val > b.val {
-            .Greater
-        } else if a.idx < b.idx {
-            .Less
-        } else if a.idx > b.idx {
-            .Greater
-        } else {
-            .Equal
+    if stable_ties {
+        pairs.sort_unstable_by { a, b =>
+            if a.val < b.val {
+                .Less
+            } else if a.val > b.val {
+                .Greater
+            } else if a.idx < b.idx {
+                .Less
+            } else if a.idx > b.idx {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    } else {
+        pairs.sort_unstable_by { a, b =>
+            if a.val < b.val {
+                .Less
+            } else if a.val > b.val {
+                .Greater
+            } else {
+                .Equal
+            }
         }
     }
     pairs
@@ -293,7 +305,7 @@ priv fn sort_val_idx(xs: [f64]) -> Vec<ValIdx> fails { Error } {
 
 /// Return indices that sort `xs` in ascending order with stable tie-breaking (`np.argsort(..., kind="stable")`).
 pub fn argsort_f64(xs: [f64]) -> Vec<u64> fails { Error } {
-    let pairs = sort_val_idx(xs)?
+    let pairs = sort_val_idx(xs, true)?
     let out = Vec.with_capacity<u64>(pairs.len())
     for p in pairs {
         out.push(p.idx)
@@ -306,7 +318,7 @@ pub fn rankdata_average(xs: [f64]) -> Vec<f64> fails { Error } {
     if xs.len() == 0u64 {
         fail .Empty
     }
-    let pairs = sort_val_idx(xs)?
+    let pairs = sort_val_idx(xs, false)?
     let n = pairs.len()
     let ranks = Vec.filled<f64>(n, 0.0)
     let start: u64 = 0u64

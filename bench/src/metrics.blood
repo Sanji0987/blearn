@@ -1,0 +1,55 @@
+namespace bench.metrics
+
+/// Head-to-head Gate 2 benchmark for `blearn.metrics` on 100k-element inputs.
+pub fn main() needs { std.sys.Stdio } fails { blearn.core.Error, std.sys.IoError } {
+    let n: u64 = 100000u64
+    let rng = std.rand.seeded(42u64)
+
+    let y_true = Vec.with_capacity<f64>(n)
+    let y_pred = Vec.with_capacity<f64>(n)
+    let y_bin = Vec.with_capacity<u64>(n)
+    let y_score = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        let yt = rng.normal()
+        y_true.push(yt)
+        y_pred.push(yt + 0.25 * rng.normal())
+        let lbl = rng.below(2u64)
+        y_bin.push(lbl)
+        y_score.push(lbl.to_f64() * 0.7 + rng.normal())
+    }
+
+    let runs: u64 = 7u64
+    let sink: f64 = 0.0
+
+    let _ = blearn.metrics.r2_score(y_true, y_pred)?
+    let t_r2 = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.r2_score(y_true, y_pred)?
+        t_r2.push((std.perf.now_ns() - t0).to_f64() / 1000000.0)
+    }
+    std.slice.sort_f64(mut t_r2)
+
+    let _ = blearn.metrics.roc_auc_score(y_bin, y_score)?
+    let t_auc = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.roc_auc_score(y_bin, y_score)?
+        t_auc.push((std.perf.now_ns() - t0).to_f64() / 1000000.0)
+    }
+    std.slice.sort_f64(mut t_auc)
+
+    let _ = blearn.metrics.spearmanr(y_true, y_pred)?
+    let t_sp = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.spearmanr(y_true, y_pred)?
+        t_sp.push((std.perf.now_ns() - t0).to_f64() / 1000000.0)
+    }
+    std.slice.sort_f64(mut t_sp)
+
+    let _ = sink.black_box()
+    std.sys.Stdio.write_out("blood r2_score_100k_ms=${t_r2[3u64]}\n")?
+    std.sys.Stdio.write_out("blood roc_auc_100k_ms=${t_auc[3u64]}\n")?
+    std.sys.Stdio.write_out("blood spearmanr_100k_ms=${t_sp[3u64]}\n")?
+}

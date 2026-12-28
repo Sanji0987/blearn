@@ -12,3 +12,7 @@ Head-to-head benchmarks comparing pure Blood (`blearn`, `--release`, zero `unsaf
 | **Phase 0a** | `blearn.core` | `parse_csv_bytes` (`100k × 10`, `f64`) | **11.01 ms** | 84.13 ms (`np.loadtxt`) / 205.29 ms (`csv`) | **7.6×–18.6× faster** (via `pkg/csv`, 0 buf copies) |
 | **Phase 0a** | `blearn.core` | `take_rows` (`80k` from `100k × 40`) | **4.66 ms** | 4.60 ms (`X[idx]`) | **1.0× parity** |
 | **Phase 0a** | `blearn.core` | Peak RSS RAM (full 100k suite) | **73.4 MiB** | 220.9 MiB | **3.0× less RAM** (`blood profile`: 0 findings) |
+| **Phase 1a** | `blearn.metrics` | `r2_score` (`100k`, `f64`) | **0.048 ms** | 0.506 ms (`sklearn.metrics.r2_score`) | **10.5× faster** (`f64x4` fused SIMD) |
+| **Phase 1a** | `blearn.metrics` | `roc_auc_score` (`100k`, binary) | **5.28 ms** | 22.73 ms (`sklearn.metrics.roc_auc_score`) | **4.3× faster** (single-pass tie-grouped) |
+| **Phase 1a** | `blearn.metrics` | `spearmanr` (`100k`, `f64`) | **9.25 ms** | 20.88 ms (`scipy.stats.spearmanr`) | **2.3× faster** |
+| **Phase 1a** | `blearn.metrics` | Peak RSS RAM (100k metrics suite) | **6.4 MiB** | 128.7 MiB | **20.1× less RAM** (`blood profile`: 0 findings) |
