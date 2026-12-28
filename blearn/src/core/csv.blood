@@ -1,6 +1,11 @@
 namespace blearn.core
 
 /// Options controlling numeric CSV/TSV parsing via Blood's first-party `csv` package.
+///
+/// - `strict_quotes: true` (default): enforces strict RFC 4180 quoting (`" 1.25 "` is valid,
+///   while spaces outside quotes such as ` "1.25" ` fail with `Error.CsvSyntax`).
+/// - `strict_quotes: false`: permissive mode allowing whitespace around quoted fields
+///   (e.g., ` "1.25" `), while still rejecting unbalanced quotes or corrupted tokens.
 @derive(Copy, Eq, Show)
 pub struct CsvOptions {
     pub has_header: bool = true
@@ -32,19 +37,88 @@ priv fn trim_ascii_bytes(bs: [u8]) -> [u8] {
     bs[start..end]
 }
 
-priv fn map_csv_error(e: csv.Error) -> Error {
+priv fn map_csv_syntax_error(e: csv.Error) -> Error {
     match e {
-        .UnclosedQuote { line, offset } => .Csv { line, col: offset }
-        .BareQuote { line, offset } => .Csv { line, col: offset }
-        .TrailingAfterQuote { line, offset } => .Csv { line, col: offset }
-        .FieldTooLarge { line, offset } => .Csv { line, col: offset }
-        .TooManyFields { line, offset } => .Csv { line, col: offset }
+        .UnclosedQuote { line, offset } => .CsvSyntax { line, byte_offset: offset }
+        .BareQuote { line, offset } => .CsvSyntax { line, byte_offset: offset }
+        .TrailingAfterQuote { line, offset } => .CsvSyntax { line, byte_offset: offset }
+        .FieldTooLarge { line, offset } => .CsvSyntax { line, byte_offset: offset }
+        .TooManyFields { line, offset } => .CsvSyntax { line, byte_offset: offset }
+    }
+}
+
+/// True only for an actual unquoted blank/whitespace-only line, never for a quoted empty field `""`.
+priv fn is_true_blank_row(spans: [csv.FieldSpan], bytes: [u8]) -> bool {
+    if spans.len() == 0u64 {
+        return true
+    }
+    if spans.len() != 1u64 {
+        return false
+    }
+    let sp = spans[0u64]
+    if !(sp.quoting is .Plain) {
+        return false
+    }
+    trim_ascii_bytes(sp.slice(bytes)).len() == 0u64
+}
+
+/// Unwrap optional outer quotes around a trimmed unquoted field in permissive (`strict_quotes: false`) mode.
+priv fn unwrap_permissive_quotes(
+    field: [u8],
+    trim_ws: bool,
+    line: u64,
+    col: u64,
+) -> [u8] fails { Error } {
+    let n = field.len()
+    if n == 0u64 {
+        return field
+    }
+    let starts_q = field[0u64] == '"'
+    let ends_q = field[n - 1u64] == '"'
+    if !starts_q && !ends_q {
+        return field
+    }
+    if !starts_q || !ends_q || n < 2u64 {
+        fail .CsvCell { line, col }
+    }
+    let inner = field[1u64..(n - 1u64)]
+    for b in inner {
+        if b == '"' {
+            fail .CsvCell { line, col }
+        }
+    }
+    if trim_ws { trim_ascii_bytes(inner) } else { inner }
+}
+
+/// Extract the decoded bytes for one field into `unesc_buf` (only allocating/copying for `.Escaped`).
+priv fn field_bytes(
+    sp: csv.FieldSpan,
+    bytes: [u8],
+    copts: csv.Options,
+    opts: CsvOptions,
+    line: u64,
+    col: u64,
+    mut unesc_buf: std.bytes.Bytes,
+) -> [u8] fails { Error } {
+    let raw: [u8] = if sp.quoting is .Escaped {
+        unesc_buf.clear()
+        csv.unescape_into(bytes, copts, sp.start, sp.end, mut unesc_buf)
+        unesc_buf
+    } else {
+        sp.slice(bytes)
+    }
+    let trimmed = if opts.trim_whitespace { trim_ascii_bytes(raw) } else { raw }
+    if !opts.strict_quotes && sp.quoting is .Plain {
+        unwrap_permissive_quotes(trimmed, opts.trim_whitespace, line, col)?
+    } else {
+        trimmed
     }
 }
 
 /// Parse a numeric CSV/TSV byte buffer into a `CsvTable` with zero per-cell string allocations.
 ///
-/// Handles UTF-8 BOM, LF/CRLF, RFC 4180 quotes, optional headers, and custom delimiters.
+/// Handles UTF-8 BOM, LF/CRLF, RFC 4180 strict or permissive quoting, optional headers,
+/// and custom delimiters. Quoted empty fields (`""`) are never silently dropped as blank lines.
 pub fn parse_csv_bytes(bytes: [u8], opts: CsvOptions) -> CsvTable fails { Error } {
     if opts.delimiter == '\n' || opts.delimiter == '\r' || opts.delimiter == '"' {
         fail .BadOption
@@ -54,7 +128,8 @@ pub fn parse_csv_bytes(bytes: [u8], opts: CsvOptions) -> CsvTable fails { Error 
     let copts = csv.Options { delimiter: opts.delimiter, strict_quotes: opts.strict_quotes, ..base }
     let start_at = csv.bom_len(bytes)
     let cur = csv.Cursor.new(start_at, 1u64)
-    let rec = csv.OwnedRecord.new()
+    let spans = Vec.new<csv.FieldSpan>()
+    let unesc_buf = std.bytes.Bytes.new()
 
     let headers = Vec.new<str>()
     let expected_cols: u64 = 0u64
@@ -64,25 +139,25 @@ pub fn parse_csv_bytes(bytes: [u8], opts: CsvOptions) -> CsvTable fails { Error 
 
     let cur_line: u64 = 1u64
     if opts.has_header {
+        spans.clear()
         let first = try {
-            cur.next_record(bytes, copts, mut rec)?
+            cur.next_row(bytes, copts, mut spans)?
         } catch {
-            e => fail map_csv_error(e)
+            e => fail map_csv_syntax_error(e)
         }
         let .Some(hdr_row) = first else {
             fail .Empty
         }
-        expected_cols = rec.len()
+        expected_cols = spans.len()
         if expected_cols == 0u64 {
             fail .Empty
         }
         for j in 0u64..expected_cols {
-            let raw_field = rec.field(j)
-            let trimmed = if opts.trim_whitespace { trim_ascii_bytes(raw_field) } else { raw_field }
+            let cell = field_bytes(spans[j], bytes, copts, opts, cur_line, j, mut unesc_buf)?
             let name = try {
-                std.text.from_utf8_slice(trimmed)?
+                std.text.from_utf8_slice(cell)?
             } catch {
-                std.Malformed => fail .Csv { line: cur_line, col: j }
+                std.Malformed => fail .CsvCell { line: cur_line, col: j }
             }
             headers.push(move name)
         }
@@ -90,36 +165,35 @@ pub fn parse_csv_bytes(bytes: [u8], opts: CsvOptions) -> CsvTable fails { Error 
     }
 
     loop {
+        spans.clear()
         let next = try {
-            cur.next_record(bytes, copts, mut rec)?
+            cur.next_row(bytes, copts, mut spans)?
         } catch {
-            e => fail map_csv_error(e)
+            e => fail map_csv_syntax_error(e)
         }
         let .Some(row) = next else {
             break
         }
-        let n_fields = rec.len()
-        let is_blank = n_fields == 0u64 || (n_fields == 1u64 && trim_ascii_bytes(rec.field(0u64)).len() == 0u64)
-        if opts.skip_blank_lines && is_blank {
+        if opts.skip_blank_lines && is_true_blank_row(spans, bytes) {
             cur_line = row.line
             continue
         }
+        let n_fields = spans.len()
         if expected_cols == 0u64 {
             expected_cols = n_fields
             if expected_cols == 0u64 {
                 fail .Empty
             }
         } else if n_fields != expected_cols {
-            fail .Csv { line: cur_line, col: n_fields }
+            fail .CsvRagged { line: cur_line, expected_cols, actual_cols: n_fields }
         }
 
         for j in 0u64..expected_cols {
-            let raw_field = rec.field(j)
-            let field = if opts.trim_whitespace { trim_ascii_bytes(raw_field) } else { raw_field }
+            let cell = field_bytes(spans[j], bytes, copts, opts, cur_line, j, mut unesc_buf)?
             let val = try {
-                std.num.parse_f64_bytes(field)?
+                std.num.parse_f64_bytes(cell)?
             } catch {
-                std.Malformed => fail .Csv { line: cur_line, col: j }
+                std.Malformed => fail .CsvCell { line: cur_line, col: j }
             }
             if !val.is_finite() {
                 fail .NonFinite { index: values.len() }

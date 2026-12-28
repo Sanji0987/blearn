@@ -10622,6 +10622,7 @@
       "name": "header_basic",
       "text": "f1,f2,target\n1.5,-2.25,10.0\n3.0,0.0,20.5\n-4.5,1e-3,-5.0\n",
       "has_header": true,
+      "strict_quotes": true,
       "delimiter": ",",
       "headers": [
         "f1",
@@ -10643,9 +10644,26 @@
       ]
     },
     {
-      "name": "no_header_crlf_quotes_spaces",
+      "name": "strict_rfc4180_crlf_quotes_inside_spaces",
       "text": "\ufeff\" 1.25 \", -3.5e2 \r\n 0.0 ,\"42.0\"\r\n\r\n",
       "has_header": false,
+      "strict_quotes": true,
+      "delimiter": ",",
+      "headers": [],
+      "rows": 2,
+      "cols": 2,
+      "data": [
+        1.25,
+        -350.0,
+        0.0,
+        42.0
+      ]
+    },
+    {
+      "name": "permissive_whitespace_around_quotes",
+      "text": "\ufeff \"1.25\" , -3.5e2 \r\n 0.0 , \"42.0\" \r\n",
+      "has_header": false,
+      "strict_quotes": false,
       "delimiter": ",",
       "headers": [],
       "rows": 2,
@@ -10661,6 +10679,7 @@
       "name": "tsv_with_header",
       "text": "a\tb\tc\n10\t20.5\t-30.25\n40\t50.0\t60.75\n",
       "has_header": true,
+      "strict_quotes": true,
       "delimiter": "\t",
       "headers": [
         "a",

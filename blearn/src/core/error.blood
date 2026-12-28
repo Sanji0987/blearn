@@ -22,6 +22,10 @@ pub enum Error {
     Singular
     /// Iterative solver reached its iteration budget without meeting tolerance.
     NotConverged { iterations: u64 }
-    /// CSV syntax, UTF-8 header, ragged column count, or numeric parse error at 1-based `line`, 0-based `col`.
-    Csv { line: u64, col: u64 }
+    /// CSV framing/quoting syntax error reported by `pkg/csv` at 1-based `line` and 1-based `byte_offset`.
+    CsvSyntax { line: u64, byte_offset: u64 }
+    /// CSV row had a different column count than expected at 1-based `line`.
+    CsvRagged { line: u64, expected_cols: u64, actual_cols: u64 }
+    /// Unparseable numeric cell, empty quoted numeric field, or invalid UTF-8 header at 1-based `line`, 0-based `col`.
+    CsvCell { line: u64, col: u64 }
 }

@@ -34,6 +34,7 @@ priv struct CsvFixture {
     pub name: str
     pub text: str
     pub has_header: bool
+    pub strict_quotes: bool
     pub delimiter: str
     pub headers: Vec<str>
     pub rows: u64
@@ -152,6 +153,7 @@ test "core CSV fixtures match expected headers and numeric matrices" {
                 has_header: cc.has_header,
                 delimiter: delim_bytes[0u64],
                 trim_whitespace: true,
+                strict_quotes: cc.strict_quotes,
             }
             let raw_csv: [u8] = cc.text
             let tbl = parse_csv_bytes(raw_csv, opts)?
@@ -210,11 +212,48 @@ test "core rejects invalid shapes, bounds, options, and non-finite inputs" {
 
     let ragged: [u8] = "a,b\n1.0,2.0\n3.0\n"
     let ragged_res = try parse_csv_bytes(ragged, CsvOptions {})
-    assert ragged_res is .Err(.Csv { line: 3u64, col: 1u64 })
+    assert ragged_res is .Err(.CsvRagged { line: 3u64, expected_cols: 2u64, actual_cols: 1u64 })
 
     let bad_num: [u8] = "a,b\n1.0,oops\n"
     let bad_num_res = try parse_csv_bytes(bad_num, CsvOptions {})
-    assert bad_num_res is .Err(.Csv { line: 2u64, col: 1u64 })
+    assert bad_num_res is .Err(.CsvCell { line: 2u64, col: 1u64 })
+}
+
+test "CSV distinguishes quoted empty fields from blank lines and enforces strict vs permissive quotes" {
+    // Reviewer defect 2a: quoted empty numeric field in a 1-column CSV must NOT be dropped as blank
+    let quoted_empty: [u8] = "a\n1\n\"\"\n3\n"
+    assert (try parse_csv_bytes(quoted_empty, CsvOptions {})) is .Err(.CsvCell { line: 3u64, col: 0u64 })
+    assert (try parse_csv_bytes(quoted_empty, CsvOptions { strict_quotes: false })) is .Err(.CsvCell { line: 3u64, col: 0u64 })
+
+    // Permissive spaces around quoted empty field must also fail rather than silently drop
+    let spaced_quoted_empty: [u8] = "a\n1\n \"\" \n3\n"
+    assert (try parse_csv_bytes(spaced_quoted_empty, CsvOptions { strict_quotes: false })) is .Err(.CsvCell { line: 3u64, col: 0u64 })
+
+    // Genuine unquoted blank line is skipped when skip_blank_lines=true, rejected when false
+    let real_blank: [u8] = "a\n1\n\n3\n"
+    let tbl_blank = parse_csv_bytes(real_blank, CsvOptions { skip_blank_lines: true })?
+    assert tbl_blank.data.rows == 2u64
+    assert_slice_close(tbl_blank.data.data, [1.0, 3.0], 0.0, 0.0)
+    assert (try parse_csv_bytes(real_blank, CsvOptions { skip_blank_lines: false })) is .Err(.CsvRagged { line: 3u64, expected_cols: 1u64, actual_cols: 0u64 })
+
+    // Reviewer defect 2b & 2c: original whitespace-around-quotes fixture rejected with byte_offset
+    // in strict mode, parsed cleanly in permissive mode
+    let ws_quotes: [u8] = " \"1.25\" , -3.5e2 \r\n 0.0 , \"42.0\" \r\n"
+    assert (try parse_csv_bytes(ws_quotes, CsvOptions { has_header: false, strict_quotes: true })) is .Err(.CsvSyntax { line: 1u64, byte_offset: 2u64 })
+    let tbl_perm = parse_csv_bytes(ws_quotes, CsvOptions { has_header: false, strict_quotes: false })?
+    assert tbl_perm.data.rows == 2u64
+    assert tbl_perm.data.cols == 2u64
+    assert_slice_close(tbl_perm.data.data, [1.25, -350.0, 0.0, 42.0], 1e-12, 1e-12)
+
+    // Unclosed quote reports CsvSyntax with exact 1-based line and 1-based byte_offset (not column)
+    let unclosed: [u8] = "a,b\n1.0,\"2.0\n"
+    assert (try parse_csv_bytes(unclosed, CsvOptions { strict_quotes: true })) is .Err(.CsvSyntax { line: 2u64, byte_offset: 9u64 })
+
+    // Escaped quotes inside header decode properly via csv.unescape_into
+    let esc_hdr: [u8] = "\"col\"\"1\",b\n1.0,2.0\n"
+    let tbl_esc = parse_csv_bytes(esc_hdr, CsvOptions {})?
+    assert tbl_esc.headers == ["col\"1", "b"]
+    assert_slice_close(tbl_esc.data.data, [1.0, 2.0], 0.0, 0.0)
 }
 
 test "core numerical stability across extreme scales (overflow, underflow, subnormal, huge spread)" {
