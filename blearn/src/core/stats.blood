@@ -59,63 +59,63 @@ pub fn mean(xs: [f64]) -> f64 fails { Error } {
     let mu = pairwise_sum(xs) / xs.len().to_f64()
     if !mu.is_finite() {
         check_finite_slice(xs)?
-        return pairwise_sum_scaled(xs, 1.0 / xs.len().to_f64())
+        return neumaier_sum_scaled(xs, 1.0 / xs.len().to_f64())
     }
     mu
 }
 
-/// Fast-path Chan-Golub-LeVeque sum of squared deviations around `mu` via block-pairwise SIMD.
-priv fn sum_sq_dev_simd(xs: [f64], mu: f64) -> f64 {
+/// Fast-path Chan-Golub-LeVeque sum of squared deviations around `mu`:
+/// block-pairwise SIMD for non-negative `sum_sq` and SIMD `NeumaierSum4` for the signed
+/// cancellation-sensitive Chan correction `sum_diff = sum(x_i - mu)`.
+priv fn sum_sq_dev_simd(xs: [f64], mu: f64) -> (f64, f64) {
     let n = xs.len()
     let mu_v = std.simd.f64x4.splat(mu)
     let sq_pw = PairwiseSum.new()
-    let diff_pw = PairwiseSum.new()
+    let diff_v = NeumaierSum4.new()
+    let diff_tail = NeumaierSum.new()
     let i: u64 = 0u64
     while i < n {
         let blk_end = if i + PAIRWISE_BLOCK <= n { i + PAIRWISE_BLOCK } else { n }
         let sq_v0 = std.simd.f64x4.splat(0.0)
         let sq_v1 = std.simd.f64x4.splat(0.0)
-        let diff_v0 = std.simd.f64x4.splat(0.0)
-        let diff_v1 = std.simd.f64x4.splat(0.0)
         while i + 8u64 <= blk_end {
             let d0 = std.simd.f64x4.load_slice(xs, i) - mu_v
             let d1 = std.simd.f64x4.load_slice(xs, i + 4u64) - mu_v
-            diff_v0 = diff_v0 + d0
-            diff_v1 = diff_v1 + d1
+            diff_v.add(d0)
+            diff_v.add(d1)
             sq_v0 = std.simd.f64x4.fma(d0, d0, sq_v0)
             sq_v1 = std.simd.f64x4.fma(d1, d1, sq_v1)
             i += 8u64
         }
         while i + 4u64 <= blk_end {
             let d = std.simd.f64x4.load_slice(xs, i) - mu_v
-            diff_v0 = diff_v0 + d
+            diff_v.add(d)
             sq_v0 = std.simd.f64x4.fma(d, d, sq_v0)
             i += 4u64
         }
         let b_sq = (sq_v0 + sq_v1).reduce_add()
-        let b_diff = (diff_v0 + diff_v1).reduce_add()
         if i < blk_end {
             let t_sq = PairwiseSum.new()
-            let t_diff = PairwiseSum.new()
             while i < blk_end {
                 let d = xs[i] - mu
-                t_diff.add(d)
+                diff_tail.add(d)
                 t_sq.add(d * d)
                 i += 1u64
             }
             b_sq += t_sq.finish()
-            b_diff += t_diff.finish()
         }
         sq_pw.add(b_sq)
-        diff_pw.add(b_diff)
     }
     let sum_sq = sq_pw.finish()
-    let sum_diff = diff_pw.finish()
+    let diff_all = diff_v.to_scalar()
+    diff_all.merge(diff_tail)
+    let sum_diff = diff_all.finish()
     let ss = sum_sq - (sum_diff * sum_diff) / n.to_f64()
-    if ss < 0.0 { 0.0 } else { ss }
+    (if ss < 0.0 { 0.0 } else { ss }, sum_sq)
 }
 
-/// Overflow- and underflow-safe standard deviation using L-infinity deviation scaling and pairwise sums.
+/// Overflow-, underflow-, and cancellation-safe standard deviation using reference-point
+/// centering, L-infinity deviation scaling, and Neumaier compensated accumulation.
 priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
     check_finite_slice(xs)?
     let n = xs.len()
@@ -128,20 +128,42 @@ priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
         return 0.0
     }
     let n_f = n.to_f64()
-    // Power-of-two pre-scaling prevents `x[i] - mean` from overflowing on asymmetric ~1e308 inputs
+    // Power-of-two pre-scaling prevents `x[i] - x_ref` from overflowing on asymmetric ~1e308 inputs
     // with zero rounding error.
     let pre = if max_abs_slice(xs) > 1e300 { 0.25 } else { 1.0 }
 
-    let mu_pw = PairwiseSum.new()
+    // Reference-point centering: start at `xs[0]`, then refine to the sample closest to the mean
+    // so bulk-plus-outlier distributions (e.g., `9.999` + 1 ULP) never cancel in `d_bar`.
+    let ref_s = x0 * pre
     let inv_n = 1.0 / n_f
+    let d_ns = NeumaierSum.new()
     for x in xs {
-        mu_pw.add((x * pre) * inv_n)
+        d_ns.add((x * pre - ref_s) * inv_n)
     }
-    let mu_s = mu_pw.finish()
+    let d_bar = d_ns.finish()
+    let approx_mu = ref_s + d_bar
+    let best_ref_s = ref_s
+    let best_dist = (ref_s - approx_mu).abs()
+    for x in xs {
+        let xs_p = x * pre
+        let dist = (xs_p - approx_mu).abs()
+        if dist < best_dist {
+            best_dist = dist
+            best_ref_s = xs_p
+        }
+    }
+    if best_ref_s != ref_s {
+        ref_s = best_ref_s
+        let d2 = NeumaierSum.new()
+        for x in xs {
+            d2.add((x * pre - ref_s) * inv_n)
+        }
+        d_bar = d2.finish()
+    }
 
     let max_dev = 0.0
     for x in xs {
-        let d = (x * pre - mu_s).abs()
+        let d = ((x * pre - ref_s) - d_bar).abs()
         if d > max_dev {
             max_dev = d
         }
@@ -150,15 +172,15 @@ priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
         return 0.0
     }
 
-    let sum_sq_pw = PairwiseSum.new()
-    let sum_diff_pw = PairwiseSum.new()
+    let sum_sq_ns = NeumaierSum.new()
+    let sum_diff_ns = NeumaierSum.new()
     for x in xs {
-        let u = (x * pre - mu_s) / max_dev
-        sum_diff_pw.add(u)
-        sum_sq_pw.add(u * u)
+        let u = ((x * pre - ref_s) - d_bar) / max_dev
+        sum_diff_ns.add(u)
+        sum_sq_ns.add(u * u)
     }
-    let sum_sq = sum_sq_pw.finish()
-    let sum_diff = sum_diff_pw.finish()
+    let sum_sq = sum_sq_ns.finish()
+    let sum_diff = sum_diff_ns.finish()
     let ss_u = sum_sq - (sum_diff * sum_diff) / n_f
     let clamped = if ss_u < 0.0 { 0.0 } else { ss_u }
     // Multiply by `sqrt(...)` BEFORE dividing by `pre` so asymmetric distributions with
@@ -166,7 +188,7 @@ priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
     (max_dev * (clamped / (n - ddof).to_f64()).sqrt()) / pre
 }
 
-/// Overflow- and underflow-safe single-column variance fallback without copying the column.
+/// Overflow-, underflow-, and cancellation-safe single-column variance fallback (zero column copy).
 priv fn col_var_scaled_safe(x: MatView, col: u64, ddof: u64) -> f64 fails { Error } {
     let n = x.rows
     let first = x.data[col]
@@ -190,15 +212,37 @@ priv fn col_var_scaled_safe(x: MatView, col: u64, ddof: u64) -> f64 fails { Erro
     }
     let n_f = n.to_f64()
     let pre = if max_abs > 1e300 { 0.25 } else { 1.0 }
+
+    let ref_s = first * pre
     let inv_n = 1.0 / n_f
-    let mu_pw = PairwiseSum.new()
+    let d_ns = NeumaierSum.new()
     for r in 0u64..n {
-        mu_pw.add((x.data[r * x.ld + col] * pre) * inv_n)
+        d_ns.add((x.data[r * x.ld + col] * pre - ref_s) * inv_n)
     }
-    let mu_s = mu_pw.finish()
+    let d_bar = d_ns.finish()
+    let approx_mu = ref_s + d_bar
+    let best_ref_s = ref_s
+    let best_dist = (ref_s - approx_mu).abs()
+    for r in 0u64..n {
+        let vp = x.data[r * x.ld + col] * pre
+        let dist = (vp - approx_mu).abs()
+        if dist < best_dist {
+            best_dist = dist
+            best_ref_s = vp
+        }
+    }
+    if best_ref_s != ref_s {
+        ref_s = best_ref_s
+        let d2 = NeumaierSum.new()
+        for r in 0u64..n {
+            d2.add((x.data[r * x.ld + col] * pre - ref_s) * inv_n)
+        }
+        d_bar = d2.finish()
+    }
+
     let max_dev = 0.0
     for r in 0u64..n {
-        let d = (x.data[r * x.ld + col] * pre - mu_s).abs()
+        let d = ((x.data[r * x.ld + col] * pre - ref_s) - d_bar).abs()
         if d > max_dev {
             max_dev = d
         }
@@ -206,15 +250,15 @@ priv fn col_var_scaled_safe(x: MatView, col: u64, ddof: u64) -> f64 fails { Erro
     if max_dev == 0.0 {
         return 0.0
     }
-    let sum_sq_pw = PairwiseSum.new()
-    let sum_diff_pw = PairwiseSum.new()
+    let sum_sq_ns = NeumaierSum.new()
+    let sum_diff_ns = NeumaierSum.new()
     for r in 0u64..n {
-        let u = (x.data[r * x.ld + col] * pre - mu_s) / max_dev
-        sum_diff_pw.add(u)
-        sum_sq_pw.add(u * u)
+        let u = ((x.data[r * x.ld + col] * pre - ref_s) - d_bar) / max_dev
+        sum_diff_ns.add(u)
+        sum_sq_ns.add(u * u)
     }
-    let sum_sq = sum_sq_pw.finish()
-    let sum_diff = sum_diff_pw.finish()
+    let sum_sq = sum_sq_ns.finish()
+    let sum_diff = sum_diff_ns.finish()
     let ss_u = sum_sq - (sum_diff * sum_diff) / n_f
     let clamped = if ss_u < 0.0 { 0.0 } else { ss_u }
     let s = (max_dev * (clamped / (n - ddof).to_f64()).sqrt()) / pre
@@ -224,8 +268,8 @@ priv fn col_var_scaled_safe(x: MatView, col: u64, ddof: u64) -> f64 fails { Erro
 /// Variance of a finite slice with delta degrees of freedom `ddof` (matches `np.var(x, ddof=ddof)`).
 ///
 /// Uses the corrected two-pass Chan-Golub-LeVeque algorithm on ordinary inputs and falls back to
-/// L-infinity-scaled accumulation when intermediate squares would overflow or underflow (e.g.,
-/// returning exact `1e308` on `[-1e154, 1e154]`).
+/// reference-centered L-infinity-scaled Neumaier accumulation when intermediate squares would
+/// overflow/underflow or suffer large-offset cancellation.
 pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
     if xs.len() == 0u64 {
         fail .Empty
@@ -235,9 +279,9 @@ pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
     }
 
     let mu = mean(xs)?
-    let ss = sum_sq_dev_simd(xs, mu)
-    let eps_guard = 1e-26 * xs.len().to_f64() * (mu * mu + 1.0)
-    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard {
+    let (ss, raw_sq) = sum_sq_dev_simd(xs, mu)
+    let eps_guard = 1e-18 * xs.len().to_f64() * (mu * mu + 1.0)
+    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard && ss > 1e-6 * raw_sq {
         ss / (xs.len() - ddof).to_f64()
     } else {
         let s = std_dev_scaled_safe(xs, ddof)?
@@ -247,8 +291,8 @@ pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
 
 /// Standard deviation with delta degrees of freedom `ddof` (matches `np.std(x, ddof=ddof)`).
 ///
-/// Uses a fast SIMD two-pass path for ordinary inputs and falls back to L-infinity-scaled
-/// accumulation when intermediate squares would overflow or underflow (`|d| > 1e100` or `< 1e-100`).
+/// Uses a fast SIMD two-pass path for ordinary inputs and falls back to reference-centered
+/// L-infinity-scaled Neumaier accumulation for extreme scales or cancellation regimes.
 pub fn std_dev(xs: [f64], ddof: u64) -> f64 fails { Error } {
     if xs.len() == 0u64 {
         fail .Empty
@@ -258,9 +302,9 @@ pub fn std_dev(xs: [f64], ddof: u64) -> f64 fails { Error } {
     }
 
     let mu = mean(xs)?
-    let ss = sum_sq_dev_simd(xs, mu)
-    let eps_guard = 1e-26 * xs.len().to_f64() * (mu * mu + 1.0)
-    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard {
+    let (ss, raw_sq) = sum_sq_dev_simd(xs, mu)
+    let eps_guard = 1e-18 * xs.len().to_f64() * (mu * mu + 1.0)
+    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard && ss > 1e-6 * raw_sq {
         (ss / (xs.len() - ddof).to_f64()).sqrt()
     } else {
         std_dev_scaled_safe(xs, ddof)?
@@ -301,11 +345,11 @@ pub fn col_means(x: MatView) -> Vec<f64> fails { Error } {
         let inv_n = 1.0 / n_f
         for c in 0u64..cols {
             if !sums[c].is_finite() {
-                let s_pw = PairwiseSum.new()
+                let s_ns = NeumaierSum.new()
                 for rr in 0u64..rows {
-                    s_pw.add(x.data[rr * x.ld + c] * inv_n)
+                    s_ns.add(x.data[rr * x.ld + c] * inv_n)
                 }
-                sums[c] = s_pw.finish()
+                sums[c] = s_ns.finish()
             }
         }
     }
@@ -350,10 +394,11 @@ pub fn col_means_and_vars(x: MatView, ddof: u64) -> (Vec<f64>, Vec<f64>) fails {
 
     for c in 0u64..cols {
         let sd = sum_diff[c]
-        let ss = sum_sq[c] - (sd * sd) / n_f
+        let raw_sq = sum_sq[c]
+        let ss = raw_sq - (sd * sd) / n_f
         let mu = means[c]
-        let eps_guard = 1e-26 * n_f * (mu * mu + 1.0)
-        if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard {
+        let eps_guard = 1e-18 * n_f * (mu * mu + 1.0)
+        if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard && ss > 1e-6 * raw_sq {
             sum_sq[c] = ss / denom
         } else {
             sum_sq[c] = col_var_scaled_safe(x, c, ddof)?

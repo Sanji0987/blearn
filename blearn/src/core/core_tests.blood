@@ -403,6 +403,56 @@ test "pairwise summation bounds large-N floating-point accumulation drift across
     assert cv[3u64] == 0.0
 }
 
+test "Neumaier compensated summation handles catastrophic cancellation, merging, SIMD lanes, and IEEE-754 Inf/NaN" {
+    // Classic Neumaier counterexample where naive sum AND Kahan both return 0.0 instead of 2.0
+    let classic: [f64; 4] = [1.0, 1e100, 1.0, -1e100]
+    let ns = NeumaierSum.new()
+    for v in classic { ns.add(v) }
+    assert ns.finish() == 2.0
+    assert neumaier_sum(classic) == 2.0
+
+    // Cross-lane SIMD cancellation (1e16 and -1e16 in lanes 0 and 2, small increments in lanes 1 and 3)
+    let cross: [f64; 8] = [1e16, 0.25, -1e16, 0.5, 1e16, 0.125, -1e16, 0.125]
+    assert neumaier_sum(cross) == 1.0
+
+    // Merging compensated partials whose primary sums cancel completely
+    let p1 = NeumaierSum.new()
+    p1.add(1e16)
+    p1.add(0.25)
+    let p2 = NeumaierSum.new()
+    p2.add(-1e16)
+    p2.add(0.5)
+    p1.merge(p2)
+    assert p1.finish() == 0.75
+
+    // Strict IEEE-754 overflow (+Inf must stay +Inf, NOT +Inf + (-Inf) = NaN) and NaN propagation
+    let ov = NeumaierSum.new()
+    ov.add(1e308)
+    ov.add(1e308)
+    ov.add(1.0)
+    assert ov.finish() == std.f64.INFINITY
+
+    let ov_v = NeumaierSum4.new()
+    ov_v.add(std.simd.f64x4.from_array([1e308, 1.0, 2.0, 3.0]))
+    ov_v.add(std.simd.f64x4.from_array([1e308, 4.0, 5.0, 6.0]))
+    assert ov_v.finish() == std.f64.INFINITY
+
+    let nan_s = NeumaierSum.new()
+    nan_s.add(1.0)
+    nan_s.add(std.f64.NAN)
+    assert nan_s.finish().is_nan()
+
+    // Reference-centered variance/std on 16,384-element 1-ULP outlier distribution
+    let n: u64 = 16384u64
+    let bulk = Vec.filled<f64>(n, 9.999)
+    bulk[0u64] = 9.999000000000002
+    let delta = bulk[0u64] - 9.999
+    let nf = n.to_f64()
+    let want_var = delta * delta * ((nf - 1.0) / (nf * nf))
+    assert approx_eq(variance(bulk, 0u64)?, want_var, 0.0, 1e-12)
+    assert approx_eq(std_dev(bulk, 0u64)?, want_var.sqrt(), 0.0, 1e-12)
+}
+
 test "CsvTable.split_col separates features and target" {
     let text: [u8] = "x1,x2,y\n1.0,2.0,10.0\n3.0,4.0,20.0\n"
     let tbl = parse_csv_bytes(text, CsvOptions {})?

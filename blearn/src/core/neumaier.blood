@@ -1,0 +1,141 @@
+namespace blearn.core
+
+/// Zero-allocation Neumaier (1974) compensated summation accumulator (strict IEEE-754).
+///
+/// Tracks a running sum `sum` and first-order rounding error compensation `comp` such that
+/// the true mathematical sum is approximated by `sum + comp`. Handles incoming terms larger
+/// than the running sum (`|x| > |sum|`) and preserves strict IEEE-754 infinity/NaN semantics.
+@derive(Copy)
+pub struct NeumaierSum {
+    pub sum: f64
+    pub comp: f64
+}
+
+/// Construct an empty [[NeumaierSum]] accumulator.
+@inline(always)
+pub fn NeumaierSum.new() -> NeumaierSum {
+    NeumaierSum { sum: 0.0, comp: 0.0 }
+}
+
+/// Add a single `f64` value with Neumaier first-order error compensation.
+@inline(always)
+pub fn NeumaierSum.add(mut s: NeumaierSum, x: f64) {
+    let t = s.sum + x
+    if s.sum.abs() >= x.abs() {
+        s.comp += (s.sum - t) + x
+    } else {
+        s.comp += (x - t) + s.sum
+    }
+    s.sum = t
+}
+
+/// Merge another compensated partial [[NeumaierSum]] without losing its compensation term.
+///
+/// Skips `other.comp` when `other.sum` is already non-finite so an overflowed `+Inf` partial
+/// (whose internal `comp` became `-Inf`) never turns into `NaN`.
+@inline(always)
+pub fn NeumaierSum.merge(mut s: NeumaierSum, other: NeumaierSum) {
+    s.add(other.sum)
+    if other.sum.is_finite() {
+        s.add(other.comp)
+    }
+}
+
+/// Return the compensated total `sum + comp`, preserving IEEE-754 `±Inf`/`NaN` if `sum` overflowed.
+@inline(always)
+pub fn NeumaierSum.finish(s: NeumaierSum) -> f64 {
+    if s.sum.is_finite() {
+        s.sum + s.comp
+    } else {
+        s.sum
+    }
+}
+
+/// 4-lane SIMD Neumaier compensated accumulator over `std.simd.f64x4` (zero heap allocation).
+///
+/// Uses branchless `select` + `abs` (compatible with both native AVX2 and WebAssembly `+simd128`
+/// without invoking software `fma`) and collapses lanes via compensated [[NeumaierSum.merge]].
+@derive(Copy)
+pub struct NeumaierSum4 {
+    pub sum: simd<f64, 4>
+    pub comp: simd<f64, 4>
+}
+
+/// Construct an empty 4-lane SIMD [[NeumaierSum4]] accumulator.
+@inline(always)
+pub fn NeumaierSum4.new() -> NeumaierSum4 {
+    NeumaierSum4 { sum: std.simd.f64x4.splat(0.0), comp: std.simd.f64x4.splat(0.0) }
+}
+
+/// Add a 4-lane `simd<f64, 4>` vector with branchless per-lane Neumaier compensation.
+@inline(always)
+pub fn NeumaierSum4.add(mut s: NeumaierSum4, x: simd<f64, 4>) {
+    let t = s.sum + x
+    let c_ge = (s.sum - t) + x
+    let c_lt = (x - t) + s.sum
+    let err = std.simd.f64x4.select(s.sum.abs() >= x.abs(), c_ge, c_lt)
+    s.comp = s.comp + err
+    s.sum = t
+}
+
+/// Merge another 4-lane compensated partial [[NeumaierSum4]] lane-by-lane.
+@inline(always)
+pub fn NeumaierSum4.merge(mut s: NeumaierSum4, other: NeumaierSum4) {
+    s.add(other.sum)
+    // Only fold `other.comp` on lanes where `other.sum` is finite (`x - x == 0.0`).
+    let zero = std.simd.f64x4.splat(0.0)
+    let safe_comp = std.simd.f64x4.select(other.sum - other.sum == zero, other.comp, zero)
+    s.add(safe_comp)
+}
+
+/// Collapse all 4 SIMD lanes into a scalar [[NeumaierSum]] via compensated merge, preserving
+/// cancellation accuracy even across different SIMD lanes.
+pub fn NeumaierSum4.to_scalar(s: NeumaierSum4) -> NeumaierSum {
+    let sa = s.sum.to_array()
+    let ca = s.comp.to_array()
+    let out = NeumaierSum.new()
+    for i in 0u64..4u64 {
+        out.merge(NeumaierSum { sum: sa[i], comp: ca[i] })
+    }
+    out
+}
+
+/// Collapse all 4 SIMD lanes directly into the final compensated `f64` sum.
+pub fn NeumaierSum4.finish(s: NeumaierSum4) -> f64 {
+    s.to_scalar().finish()
+}
+
+/// Compensated sum of a `[f64]` slice using [[NeumaierSum4]] SIMD + scalar tail merge.
+pub fn neumaier_sum(xs: [f64]) -> f64 {
+    let n = xs.len()
+    let v = NeumaierSum4.new()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        v.add(std.simd.f64x4.load_slice(xs, i))
+        i += 4u64
+    }
+    let out = v.to_scalar()
+    while i < n {
+        out.add(xs[i])
+        i += 1u64
+    }
+    out.finish()
+}
+
+/// Compensated sum of `xs[i] * scale` using [[NeumaierSum4]] SIMD + scalar tail merge.
+pub fn neumaier_sum_scaled(xs: [f64], scale: f64) -> f64 {
+    let n = xs.len()
+    let sc_v = std.simd.f64x4.splat(scale)
+    let v = NeumaierSum4.new()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        v.add(std.simd.f64x4.load_slice(xs, i) * sc_v)
+        i += 4u64
+    }
+    let out = v.to_scalar()
+    while i < n {
+        out.add(xs[i] * scale)
+        i += 1u64
+    }
+    out.finish()
+}
