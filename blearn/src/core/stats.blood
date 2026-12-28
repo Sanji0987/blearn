@@ -1,5 +1,11 @@
 namespace blearn.core
 
+/// Lower and upper bounds for unscaled sum-of-squares fast paths.
+/// Within `[1e-200, 1e200]`, squared terms remain in normal `f64` precision and their
+/// square roots can be multiplied without overflow or underflow.
+priv const SAFE_SQ_LO: f64 = 1e-200
+priv const SAFE_SQ_HI: f64 = 1e200
+
 @derive(Copy)
 priv struct ValIdx {
     pub val: f64
@@ -31,6 +37,18 @@ priv fn mean_scaled_safe(xs: [f64]) -> f64 {
         total += x * inv_n
     }
     total
+}
+
+/// Maximum absolute value in a slice.
+pub fn max_abs_slice(xs: [f64]) -> f64 {
+    let m = 0.0
+    for x in xs {
+        let a = x.abs()
+        if a > m {
+            m = a
+        }
+    }
+    m
 }
 
 /// Accumulate `dst[c] += src[row_off + c]` across `cols` elements using `f64x4` SIMD.
@@ -88,22 +106,9 @@ pub fn mean(xs: [f64]) -> f64 fails { Error } {
     mu
 }
 
-/// Variance of a finite slice with delta degrees of freedom `ddof` (matches `np.var(x, ddof=ddof)`).
-///
-/// Uses the corrected two-pass Chan-Golub-LeVeque algorithm to prevent catastrophic cancellation
-/// on large-offset, low-variance inputs.
-pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
-    if xs.len() == 0u64 {
-        fail .Empty
-    }
-    if ddof >= xs.len() {
-        fail .BadOption
-    }
-
+/// Fast-path Chan-Golub-LeVeque sum of squared deviations around `mu`.
+priv fn sum_sq_dev_simd(xs: [f64], mu: f64) -> f64 {
     let n = xs.len()
-    let n_f = n.to_f64()
-    let mu = mean(xs)?
-
     let mu_v = std.simd.f64x4.splat(mu)
     let sq_v = std.simd.f64x4.splat(0.0)
     let diff_v = std.simd.f64x4.splat(0.0)
@@ -122,18 +127,85 @@ pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
         sum_sq = std.f64.fma(d, d, sum_sq)
         i += 1u64
     }
+    let ss = sum_sq - (sum_diff * sum_diff) / n.to_f64()
+    if ss < 0.0 { 0.0 } else { ss }
+}
 
-    let ss = sum_sq - (sum_diff * sum_diff) / n_f
+/// Overflow- and underflow-safe standard deviation using L-infinity deviation scaling.
+priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
+    check_finite_slice(xs)?
+    let n = xs.len()
+    let n_f = n.to_f64()
+    let pre = if max_abs_slice(xs) > 1e307 { 0.25 } else { 1.0 }
+
+    let mu_s = 0.0
+    let inv_n = 1.0 / n_f
+    for x in xs {
+        mu_s += (x * pre) * inv_n
+    }
+
+    let max_dev = 0.0
+    for x in xs {
+        let d = (x * pre - mu_s).abs()
+        if d > max_dev {
+            max_dev = d
+        }
+    }
+    if max_dev == 0.0 {
+        return 0.0
+    }
+
+    let sum_sq = 0.0
+    let sum_diff = 0.0
+    for x in xs {
+        let u = (x * pre - mu_s) / max_dev
+        sum_diff += u
+        sum_sq = std.f64.fma(u, u, sum_sq)
+    }
+    let ss_u = sum_sq - (sum_diff * sum_diff) / n_f
+    let clamped = if ss_u < 0.0 { 0.0 } else { ss_u }
+    (max_dev / pre) * (clamped / (n - ddof).to_f64()).sqrt()
+}
+
+/// Variance of a finite slice with delta degrees of freedom `ddof` (matches `np.var(x, ddof=ddof)`).
+///
+/// Uses the corrected two-pass Chan-Golub-LeVeque algorithm to prevent catastrophic cancellation
+/// on large-offset, low-variance inputs.
+pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    if ddof >= xs.len() {
+        fail .BadOption
+    }
+
+    let mu = mean(xs)?
+    let ss = sum_sq_dev_simd(xs, mu)
     if !ss.is_finite() {
         check_finite_slice(xs)?
     }
-    let clamped = if ss < 0.0 { 0.0 } else { ss }
-    clamped / (n - ddof).to_f64()
+    ss / (xs.len() - ddof).to_f64()
 }
 
 /// Standard deviation with delta degrees of freedom `ddof` (matches `np.std(x, ddof=ddof)`).
+///
+/// Uses a fast SIMD two-pass path for ordinary inputs and falls back to L-infinity-scaled
+/// accumulation when intermediate squares would overflow or underflow (`|d| > 1e100` or `< 1e-100`).
 pub fn std_dev(xs: [f64], ddof: u64) -> f64 fails { Error } {
-    variance(xs, ddof)?.sqrt()
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    if ddof >= xs.len() {
+        fail .BadOption
+    }
+
+    let mu = mean(xs)?
+    let ss = sum_sq_dev_simd(xs, mu)
+    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI {
+        (ss / (xs.len() - ddof).to_f64()).sqrt()
+    } else {
+        std_dev_scaled_safe(xs, ddof)?
+    }
 }
 
 /// Per-column arithmetic means in a single cache-friendly row-major SIMD pass.
@@ -206,16 +278,28 @@ pub fn col_means_and_vars(x: MatView, ddof: u64) -> (Vec<f64>, Vec<f64>) fails {
 
 /// Detect whether a feature variance is indistinguishable from zero within floating-point error.
 ///
-/// Mirrors `sklearn/preprocessing/_data.py::_is_constant_feature`.
+/// Mirrors `sklearn/preprocessing/_data.py::_is_constant_feature`, formulated in the square-root
+/// domain so `(n_samples * mean * eps)^2` cannot overflow on huge finite values.
 pub fn is_constant_feature(var: f64, mean_val: f64, n_samples: u64) -> bool {
+    if !var.is_finite() || !mean_val.is_finite() {
+        return false
+    }
+    if var <= 0.0 {
+        return true
+    }
     let eps = std.f64.EPSILON
     let n_f = n_samples.to_f64()
-    let term = n_f * mean_val * eps
-    let upper_bound = n_f * eps * var + term * term
-    var <= upper_bound
+    let linear_bound = n_f * eps * var
+    if var <= linear_bound {
+        return true
+    }
+    let term = n_f * mean_val.abs() * eps
+    (var - linear_bound).sqrt() <= term
 }
 
 /// Linear interpolation quantile on an already-sorted non-empty slice.
+///
+/// Falls back to `(1 - frac) * lo + frac * hi` when `hi - lo` overflows `f64::MAX`.
 priv fn quantile_from_sorted(sorted: [f64], q: f64) -> f64 {
     let n = sorted.len()
     if n == 1u64 {
@@ -229,7 +313,12 @@ priv fn quantile_from_sorted(sorted: [f64], q: f64) -> f64 {
         return sorted[lo]
     }
     let frac = pos - lo_f
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    let diff = sorted[hi] - sorted[lo]
+    if diff.is_finite() {
+        sorted[lo] + frac * diff
+    } else {
+        (1.0 - frac) * sorted[lo] + frac * sorted[hi]
+    }
 }
 
 /// Compute quantile `q` in `[0.0, 1.0]` using linear interpolation (`np.quantile(..., method="linear")`).

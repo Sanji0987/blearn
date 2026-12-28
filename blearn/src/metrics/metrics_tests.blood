@@ -90,6 +90,38 @@ test "metrics reject bad lengths, single-class labels, constant correlations, an
     assert (try pearsonr([1.0, 2.0, 3.0], [2.0, 2.0, 2.0])) is .Err(.BadOption)
 }
 
+test "metrics numerical stability: pearsonr overflow/underflow, r2_score exact 1e16 and extreme scales" {
+    // Reviewer defect 1a: pearsonr overflow at 1e100, 1e200, 1e307
+    assert approx_eq(pearsonr([-1e100, 0.0, 1e100], [-1e100, 0.0, 1e100])?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(pearsonr([-1e200, 0.0, 1e200], [-1e200, 0.0, 1e200])?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(pearsonr([-1e307, 0.0, 1e307], [-1e307, 0.0, 1e307])?, 1.0, 1e-12, 1e-12)
+    // Pre-scaling guard when (x - mean) itself would overflow f64::MAX
+    assert approx_eq(
+        pearsonr([-1.5e308, 1.5e308, 1.5e308, 1.5e308], [-1.5e308, 1.5e308, 1.5e308, 1.5e308])?,
+        1.0,
+        1e-12,
+        1e-12,
+    )
+
+    // Reviewer defect 1b: pearsonr underflow at 1e-100, 1e-200, 1e-307, and subnormals
+    assert approx_eq(pearsonr([-1e-100, 0.0, 1e-100], [0.0, -1e-100, 1e-100])?, 0.5, 1e-12, 1e-12)
+    assert approx_eq(pearsonr([-1e-200, 0.0, 1e-200], [0.0, -1e-200, 1e-200])?, 0.5, 1e-12, 1e-12)
+    assert approx_eq(pearsonr([-1e-307, 0.0, 1e-307], [0.0, -1e-307, 1e-307])?, 0.5, 1e-12, 1e-12)
+    assert approx_eq(pearsonr([-1e-315, 0.0, 1e-315], [0.0, -1e-315, 1e-315])?, 0.5, 1e-10, 1e-10)
+
+    // Intentional accuracy advantage over sklearn: exact Chan-corrected R² = -0.5
+    // (sklearn rounds mean(y_true) to 1e16 and erroneously returns 0.0)
+    let r2_1e16 = r2_score([1e16, 1e16, 1e16 + 2.0], [1e16, 1e16, 1e16])?
+    assert approx_eq(r2_1e16, -0.5, 1e-12, 1e-12)
+
+    // r2_score extreme-scale overflow (1e200) and underflow (1e-200): exact R² = 1 - (1e-2 / 2) = 0.995
+    assert approx_eq(r2_score([-1e200, 0.0, 1e200], [-1e200, 1e199, 1e200])?, 0.995, 1e-12, 1e-12)
+    assert approx_eq(r2_score([-1e-200, 0.0, 1e-200], [-1e-200, 1e-201, 1e-200])?, 0.995, 1e-12, 1e-12)
+
+    // mean_absolute_error finite sum overflow at 1e308
+    assert approx_eq(mean_absolute_error([1e308, 1e308], [0.0, 0.0])?, 1e308, 1e295, 1e-12)
+}
+
 // ---------------------------------------------------------------------------
 // Gate 1C: Property-based tests via std.Tape
 // ---------------------------------------------------------------------------
