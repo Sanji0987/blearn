@@ -27,7 +27,7 @@ Reproducible head-to-head benchmarks comparing pure Blood (`blearn`, `--release`
 
 ---
 
-## Phase 0a — `blearn.core` (`100k × 40` / `100k` / `100k × 10` CSV)
+## Phase 1 — `blearn.core` (`100k × 40` / `100k` / `100k × 10` CSV)
 
 Setup (disk load): Blood **34.6 ms** vs. Python **53.8 ms**.
 
@@ -49,7 +49,7 @@ Setup (disk load): Blood **34.6 ms** vs. Python **53.8 ms**.
 
 ---
 
-## Phase 1a — `blearn.metrics` (`100k` / `20k × 5`)
+## Phase 1 — `blearn.metrics` (`100k` / `20k × 5`)
 
 Setup (disk load): Blood **5.9 ms** vs. Python **6.5 ms**.
 
@@ -68,7 +68,7 @@ Setup (disk load): Blood **5.9 ms** vs. Python **6.5 ms**.
 
 ---
 
-## Phase 1b — `blearn.split` (`100k` rows, full fold materialization)
+## Phase 1 — `blearn.split` (`100k` rows, full fold materialization)
 
 Setup (disk load): Blood **1.4 ms** vs. Python **1.3 ms**.
 
@@ -111,7 +111,7 @@ Empirically measured via [`bench/wasm_probe/verify_wasm.mjs`](bench/wasm_probe/v
   - `roc_auc_100k`: **8.84 ms** (**2.95× faster than native Python**).
   - `parse_csv_plain_100kx10`: **19.73 ms** (**3.63× faster than native NumPy**).
   - `spearmanr_100k`: **24.23 ms** (vs. `21.52 ms` native SciPy).
-- **FMA lowering & cancellation safeguard:** `r2_score` (`4.99 ms`), `pearsonr` (`7.60 ms`), and `col_means_and_vars` (`105.13 ms`) incur a ~60× software-`fma` penalty under baseline `simd128` (`2.55 ms` vs. `0.043 ms` micro-probe). Because naive separate `mul+add` fails under signed cancellation (`verify_wasm.mjs` reproduces `exact = -1`, `fma = -1`, `mul_add = 0`), Phase 1.5 will follow the two-class Numerical Safeguard Policy in [`docs/WASM_FEASIBILITY.md`](docs/WASM_FEASIBILITY.md).
+- **FMA lowering & cancellation safeguard:** `r2_score` (`4.99 ms`), `pearsonr` (`7.60 ms`), and `col_means_and_vars` (`105.13 ms`) incur a ~60× software-`fma` penalty under baseline `simd128` (`2.55 ms` vs. `0.043 ms` micro-probe). Because naive separate `mul+add` fails under signed cancellation (`verify_wasm.mjs` reproduces `exact = -1`, `fma = -1`, `mul_add = 0`), Phase 2 will follow the two-class Numerical Safeguard Policy in [`docs/WASM_FEASIBILITY.md`](docs/WASM_FEASIBILITY.md).
 
 ---
 

@@ -2,7 +2,7 @@
 
 > Measured empirically on **Blood `v0.0.25`** (store vintage `#e480e909`), target `wasm32-unknown-unknown --emit cdylib`, Node.js `v26.13.1` (V8), `13th Gen Intel Core i7-13700H`, `Linux 7.3.10-5-omarchy (x86_64)`.
 > Reproducible probe: [`bench/wasm_probe/src/lib.blood`](../bench/wasm_probe/src/lib.blood) and [`bench/wasm_probe/verify_wasm.mjs`](../bench/wasm_probe/verify_wasm.mjs).
-> *Note: Execution so far is verified in Node.js (V8). Real multi-engine browser verification (Chromium, Firefox, WebKit/Safari) is a mandatory Gate 4 deliverable in Phase 1.5.*
+> *Note: Execution so far is verified in Node.js (V8). Real multi-engine browser verification (Chromium, Firefox, WebKit/Safari) is a mandatory Gate 4 deliverable in Phase 2.*
 
 ---
 
@@ -26,8 +26,8 @@ One critical performance-vs-accuracy trade-off was uncovered empirically by insp
 | Native vs. WASM IEEE-754 numerical parity | **Currently Supported** | **Bit-for-bit (`0.0` abs/rel diff + exact full 1M-float CSV SHA-256 + exact fold hashes)** verified on all 8 shared 100k comparisons + edge cases. |
 | Baseline W3C WebAssembly SIMD (`+simd128`) | **Currently Supported** | Enabled by default (`-msimd128`); `f64x2.add/sub/mul` runs at ~native speed (`0.043 ms` / 100k `f64` dot). |
 | `std.simd.f64x4.fma` fast lowering on `wasm32` | **Requires Careful Engineering** *(Safeguard policy below)* | Baseline `simd128` lacks hardware `f64x2.fma`. Separate `mul+add` is safe **only** for strictly non-negative sums of squares; signed dot products / linear algebra require exact FMA, cancellation guards, or SIMD `TwoProd`/`Dot2` compensation. |
-| Typed-array zero-leak ABI, structured error decoding, opaque handles | **Requires Engineering** *(Phase 1.5)* | Build thin TS/JS wrapper over `blood_alloc`/`blood_free` + `std.hot` handle table (1,024 slots on freestanding `wasm32`) + view re-acquisition after `memory.grow`. |
-| Non-blocking UI via Web Workers + cancellation/progress | **Requires Engineering** *(Phase 1.5)* | Dedicated Web Worker hosts the WASM module; transferable `ArrayBuffer`s keep main-thread frame budget `<16 ms` with zero COOP/COEP headers required. |
+| Typed-array zero-leak ABI, structured error decoding, opaque handles | **Requires Engineering** *(Phase 2)* | Build thin TS/JS wrapper over `blood_alloc`/`blood_free` + `std.hot` handle table (1,024 slots on freestanding `wasm32`) + view re-acquisition after `memory.grow`. |
+| Non-blocking UI via Web Workers + cancellation/progress | **Requires Engineering** *(Phase 2)* | Dedicated Web Worker hosts the WASM module; transferable `ArrayBuffer`s keep main-thread frame budget `<16 ms` with zero COOP/COEP headers required. |
 | Multi-core browser parallelism (`RandomForest`, CV folds) | **Requires Engineering** *(Worker pool)* / **Blocked by Blood** *(WASM threads)* | Blood `v0.0.25` does not emit `+atomics`/WASM shared-memory threads (`PoolTasks` runs inline with `width() == 1`). Embarrassingly parallel workloads scale across a JS Web Worker pool with independent WASM instances on any static host. |
 | Native `blas.cblas` (OpenBLAS/Accelerate) inside WASM | **Blocked by Target** *(Expected)* | Browser WASM has no OS shared BLAS library; `blearn` uses pure-Blood `blas.Ref` (`+simd128`) in WASM and optionally native BLAS on desktop. |
 | `wasm32` 4 GiB address space (practical 256 MiB–2 GiB) | **Fundamentally Constrained by Browsers** | 32-bit linear memory cap; mobile Safari often enforces ~256–512 MiB per tab. No `memory64` target in Blood `v0.0.25`. |
@@ -102,13 +102,13 @@ Accordingly, **no WASM `fma` optimization will be adopted in `blearn` without ob
 1. **Class 1 — Strictly Non-Negative Sums of Squares (`sum(d * d)`, `sum(w * d * d)` with `w >= 0`):**
    - Applies to: `variance`, `std_dev`, `col_means_and_vars`, `mean_squared_error`, and the `ss_res` / `ss_tot` accumulators of `r2_score` and `s_xx` / `s_yy` of `pearsonr`.
    - Mathematical property: every product `d_i^2 >= 0` has the **same sign**, so cross-term catastrophic cancellation between `acc` and `d_i * d_i` is **mathematically impossible**; forward relative error is strictly bounded by $(n + 1)\varepsilon$ (with Chan-Golub-LeVeque's `- sum(dev)^2 / n` computed separately from `sum(dev)`).
-   - Safeguard: allowed to use compile-time `std.os.target_os() == 3u8` `acc + a * b` in Phase 1.5 **only after** passing a dedicated native-vs-WASM adversarial test suite (including `1e16+2`, extreme scales, weighted constant targets, and near-constant variance).
+   - Safeguard: allowed to use compile-time `std.os.target_os() == 3u8` `acc + a * b` in Phase 2 **only after** passing a dedicated native-vs-WASM adversarial test suite (including `1e16+2`, extreme scales, weighted constant targets, and near-constant variance).
 2. **Class 2 — Signed Dot Products, Cross-Products, Linear Algebra & Optimization (`sum(a_i * b_i)`):**
-   - Applies to: `pearsonr` cross-product `sum(dx * dy)`, `r2_score_weighted` `sum(w * y)` / `sum(w * dev)`, `blas.Ref` (`ddot`/`dgemv`/`dgemm`), Phase 0b `linalg` (QR, Cholesky, SVD, `lstsq`), and Phase 3 L-BFGS inner products.
+   - Applies to: `pearsonr` cross-product `sum(dx * dy)`, `r2_score_weighted` `sum(w * y)` / `sum(w * dev)`, `blas.Ref` (`ddot`/`dgemv`/`dgemm`), Phase 4 `linalg` (QR, Cholesky, SVD, `lstsq`), and Phase 5 L-BFGS inner products.
    - **Hard rule:** **NEVER** blindly substitute naive `acc + a * b` for `fma` in Class 2 kernels.
    - Approved engineering strategies (to be benchmarked and verified on adversarial cancellation suites before adoption):
      - **Option A (Cancellation-guarded fast path):** Accumulate `sum_xy` and `sum_abs_xy = sum(|a_i * b_i|)` using `+simd128` `f64x2.mul` + `f64x2.add`; if `|sum_xy| < 1e-4 * sum_abs_xy` (cancellation detected — condition number `> 1e4`), fall back to exact software `fma` or compensated `Dot2`. Preserves full accuracy on `[1e8, 1e8+1] · [-1e8, 1e8-1]` while delivering ~50× speedup on well-conditioned data!
-     - **Option B (Error-free `TwoProd` + Ogita-Rump-Oishi `Dot2` in `+simd128`):** Uses Veltkamp splitting (`f64x2.mul`/`sub`/`add`) to compute exact products without software `fma()` calls, giving **106-bit effective precision** (strictly *more* accurate than hardware FMA!) for Phase 0b `linalg` inner products.
+     - **Option B (Error-free `TwoProd` + Ogita-Rump-Oishi `Dot2` in `+simd128`):** Uses Veltkamp splitting (`f64x2.mul`/`sub`/`add`) to compute exact products without software `fma()` calls, giving **106-bit effective precision** (strictly *more* accurate than hardware FMA!) for Phase 4 `linalg` inner products.
      - **Option C (Keep exact `fma`):** Retain `std.simd.f64x4.fma` wherever accuracy dominates and runtime is already interactive (`< 16 ms`).
 
 ---
@@ -143,8 +143,8 @@ Accordingly, **no WASM `fma` optimization will be adopted in `blearn` without ob
   3. **64-bit integer precision:** Pass `[i64]` labels/groups via `BigInt64Array` and return `u64` hashes/handles as `BigInt` directly from WASM exports, never via unquoted JSON numbers (which JS `JSON.parse` truncates above `2^53`).
 
 ### 5. Web Workers & Parallel Execution Mechanisms
-- **Dedicated Web Worker (Phase 1.5 baseline):** Works on **every static host** (GitHub Pages, Cloudflare Pages, plain HTTP) with **zero special COOP/COEP headers**.
-- **Multi-core parallelism (Phase 4+):**
+- **Dedicated Web Worker (Phase 2 baseline):** Works on **every static host** (GitHub Pages, Cloudflare Pages, plain HTTP) with **zero special COOP/COEP headers**.
+- **Multi-core parallelism (Phase 6+):**
   - **Worker Pool with independent WASM instances (Primary):** Split CV folds, `RandomForest` trees, hyperparameter search, and `permutation_importance` repeats across `min(navigator.hardwareConcurrency, k)` Web Workers using transferable `ArrayBuffer`s — zero COOP/COEP requirement.
   - **`SharedArrayBuffer` read-only dataset sharing (Optional progressive enhancement):** Only when `crossOriginIsolated === true`; never required for core functionality.
 
@@ -154,7 +154,7 @@ Accordingly, **no WASM `fma` optimization will be adopted in `blearn` without ob
 
 ### 7. Model & Dataset Serialization
 - Blood `std` ships **`@derive(bind.Pack)`** (compact binary serialization) and **`@derive(std.Json)`** (structured metadata/config).
-- **Recommended bundle format (Phase 5):** Versioned envelope combining `manifest.json` (`blearn` version, algorithm options, seed, dataset BLAKE3 hash via `std.hash.Blake3`, metrics, report layout) and `model.bpack` (`bind.Pack` binary weights/trees/histograms) — identically loadable in both native Blood and browser WASM.
+- **Recommended bundle format (Phase 8):** Versioned envelope combining `manifest.json` (`blearn` version, algorithm options, seed, dataset BLAKE3 hash via `std.hash.Blake3`, metrics, report layout) and `model.bpack` (`bind.Pack` binary weights/trees/histograms) — identically loadable in both native Blood and browser WASM.
 
 ### 8. Browser-Local Persistence & Offline Execution
 - **Storage:** **IndexedDB** for experiment metadata/configs/small models and **OPFS (Origin Private File System)** for multi-megabyte datasets and model snapshots (synchronous `FileSystemSyncAccessHandle` inside Web Workers).
@@ -163,19 +163,19 @@ Accordingly, **no WASM `fma` optimization will be adopted in `blearn` without ob
 ### 9. Visualization Computation & Rendering Options (Canvas / WebGL / WebGPU)
 - **Compute in Blood, render in thin JS:** Histograms, quantile/boxplot summaries, ROC curves (`roc_curve`), confusion matrices, residual diagnostics, CV fold matrices, and 2D decision-boundary grid predictions execute in Blood WASM and return flat typed arrays.
 - **2D Canvas / SVG:** Primary renderer for statistical charts, ROC curves, trees, CV grids, and draggable scatter plots (`≤ 10k` points).
-- **WebGL2 (optional Phase 5):** For `50k–200k` point scatter plots or dense decision-boundary heatmaps.
+- **WebGL2 (optional Phase 8):** For `50k–200k` point scatter plots or dense decision-boundary heatmaps.
 - **WebGPU:** Not relied upon for core compute or rendering due to uneven browser/OS coverage and deterministic pure-CPU Blood parity goals.
 
 ### 10. Native vs. WASM Numerical Consistency
 - IEEE-754 `f64` arithmetic is identical between `x86_64` and `wasm32` (**`0` ULP difference** verified on all 8 shared 100k probe comparisons when both execute identical operations).
 - **Guarded divergence points:**
-  1. Any Class 1 WASM `mul+add` path (if adopted in Phase 1.5) must stay within `rel_diff ≤ 1e-12` on both well-conditioned and adversarial tests, while Class 2 kernels preserve full cancellation safety.
-  2. Transcendentals (`exp`, `log` in Phase 0b/3) may differ by 1–2 ULPs between host `libm` and WASM `libm`; Gate 3 will test `expit`/`logsumexp`/L-BFGS convergence across both targets.
+  1. Any Class 1 WASM `mul+add` path (if adopted in Phase 2) must stay within `rel_diff ≤ 1e-12` on both well-conditioned and adversarial tests, while Class 2 kernels preserve full cancellation safety.
+  2. Transcendentals (`exp`, `log` in Phase 4/5) may differ by 1–2 ULPs between host `libm` and WASM `libm`; Gate 3 will test `expit`/`logsumexp`/L-BFGS convergence across both targets.
   3. Discrete algorithms (sorting, ranking, splitters, CART trees) must match bit-for-bit across native and WASM.
 
 ### 11. Browser Compatibility, Deployment & Portability
 - **Target feature set (`wasm32` + `simd128` + `bulk-memory`):** Supported across Chrome 91+, Edge 91+, Firefox 89+, Safari 16.4+ (iOS & macOS), and Node.js 16+.
-- **Verification gap to close in Phase 1.5:** Node.js (V8) is empirically verified today; real browser testing (Chromium/Firefox/WebKit) with Web Workers and DOM rendering is mandatory before marking Phase 1.5 complete.
+- **Verification gap to close in Phase 2:** Node.js (V8) is empirically verified today; real browser testing (Chromium/Firefox/WebKit) with Web Workers and DOM rendering is mandatory before marking Phase 2 complete.
 
 ### 12. Practical Dataset & Training Limits in the Browser
 
@@ -185,9 +185,9 @@ Honest engineering envelope (desktop browser with ~1–2 GiB tab budget; divide 
 | --- | --- | --- | --- |
 | CSV Parse + Summary Stats | up to `50k × 20` (~10–25 ms) | up to `500k × 40` (~160 MiB `f64`) | `> 1M × 100` (`> 800 MiB` RAM) |
 | Metrics & CV Splitters | up to `100k` rows (`2–25 ms`) | up to `2M` rows | `> 10M` rows |
-| OLS / Ridge / Logistic (`Phase 3`) | `10k × 50` | `100k × 200` (dense `X`: 160 MiB; Gram `200×200`: tiny) | `p > 2,000` dense SVD (`O(p^3)`) |
-| Decision Tree / Random Forest (`Phase 4a`) | `5k × 20` (live demo) | `50k × 50`, 100 trees (via Worker pool) | `> 200k` rows × 500 deep trees |
-| `HistGradientBoosting` (`Phase 4b`) | `10k × 30` (binned `u8` is 8× smaller) | `250k × 50`, 100–300 iters (`u8` matrix only 12.5 MiB) | `> 1M` rows × 1,000 iters |
+| OLS / Ridge / Logistic (`Phase 5`) | `10k × 50` | `100k × 200` (dense `X`: 160 MiB; Gram `200×200`: tiny) | `p > 2,000` dense SVD (`O(p^3)`) |
+| Decision Tree / Random Forest (`Phase 6`) | `5k × 20` (live demo) | `50k × 50`, 100 trees (via Worker pool) | `> 200k` rows × 500 deep trees |
+| `HistGradientBoosting` (`Phase 7`) | `10k × 30` (binned `u8` is 8× smaller) | `250k × 50`, 100–300 iters (`u8` matrix only 12.5 MiB) | `> 1M` rows × 1,000 iters |
 
 ---
 
@@ -200,4 +200,4 @@ Honest engineering envelope (desktop browser with ~1–2 GiB tab budget; divide 
 3. **Conflict — Workspace bloat polluting the core ML library:**
    - *Decision:* Keep `blearn/` strictly `caps: []` with zero web/UI/WASM-ABI boilerplate. Isolate WASM C-ABI bindings in `wasm/` and browser UI/demos/workspace in `web/`.
 4. **Conflict — Synchronous long training freezing interactive demos:**
-   - *Decision:* Every interactive demo runs `blearn` inside a Web Worker from Day 1 (Phase 1.5), using resident WASM dataset handles so UI controls remain responsive without re-uploading data.
+   - *Decision:* Every interactive demo runs `blearn` inside a Web Worker from Day 1 (Phase 2), using resident WASM dataset handles so UI controls remain responsive without re-uploading data.
