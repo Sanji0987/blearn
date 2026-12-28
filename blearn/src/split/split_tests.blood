@@ -1,0 +1,244 @@
+namespace blearn.split
+
+@derive(std.Json)
+priv struct FoldFixture {
+    pub train: Vec<u64>
+    pub r#test: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct KFoldFixture {
+    pub name: str
+    pub n_samples: u64
+    pub n_splits: u64
+    pub folds: Vec<FoldFixture>
+}
+
+@derive(std.Json)
+priv struct StratifiedFixture {
+    pub name: str
+    pub y: Vec<u64>
+    pub n_splits: u64
+    pub folds: Vec<FoldFixture>
+}
+
+@derive(std.Json)
+priv struct GroupFixture {
+    pub name: str
+    pub groups: Vec<u64>
+    pub n_splits: u64
+    pub folds: Vec<FoldFixture>
+}
+
+@derive(std.Json)
+priv struct LogoFixture {
+    pub name: str
+    pub groups: Vec<u64>
+    pub folds: Vec<FoldFixture>
+}
+
+@derive(std.Json)
+priv struct SplitFixtures {
+    pub kfold_cases: Vec<KFoldFixture>
+    pub stratified_cases: Vec<StratifiedFixture>
+    pub group_cases: Vec<GroupFixture>
+    pub logo_cases: Vec<LogoFixture>
+}
+
+priv fn assert_folds_eq(got: [Fold], want: [FoldFixture]) {
+    assert got.len() == want.len()
+    for f in 0u64..got.len() {
+        assert got[f].train == want[f].train
+        assert got[f].val == want[f].r#test
+    }
+}
+
+/// Assert every fold is sorted, disjoint, covers 0..n_samples, and val folds partition 0..n_samples.
+priv fn assert_valid_partition(folds: [Fold], n_samples: u64) {
+    let seen_val = Vec.filled<u64>(n_samples, 0u64)
+    for f in 0u64..folds.len() {
+        let tr = folds[f].train
+        let va = folds[f].val
+        assert tr.len() + va.len() == n_samples
+        assert va.len() > 0u64
+
+        // Strictly ascending sorted order in train and val
+        for i in 1u64..tr.len() {
+            assert tr[i - 1u64] < tr[i]
+        }
+        for i in 1u64..va.len() {
+            assert va[i - 1u64] < va[i]
+        }
+
+        // Disjointness & coverage within fold
+        let in_fold = Vec.filled<u8>(n_samples, 0u8)
+        for idx in tr {
+            assert idx < n_samples
+            assert in_fold[idx] == 0u8
+            in_fold[idx] = 1u8
+        }
+        for idx in va {
+            assert idx < n_samples
+            assert in_fold[idx] == 0u8
+            in_fold[idx] = 2u8
+            seen_val[idx] += 1u64
+        }
+    }
+    for i in 0u64..n_samples {
+        assert seen_val[i] == 1u64
+    }
+}
+
+/// Assert zero group leakage: train and val groups are strictly disjoint in every fold.
+priv fn assert_no_group_leakage(folds: [Fold], groups: [u64]) {
+    for f in 0u64..folds.len() {
+        let train_groups = Set.new<u64>()
+        for idx in folds[f].train {
+            let _ = train_groups.insert(groups[idx])
+        }
+        for idx in folds[f].val {
+            assert !train_groups.contains(groups[idx])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1A: Exact index-for-index fixture parity against scikit-learn
+// ---------------------------------------------------------------------------
+
+test "split fixtures match scikit-learn exactly" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/split.json")?
+        let fx = std.json.decode_bytes<SplitFixtures>(raw)?
+
+        for kc in fx.kfold_cases {
+            let folds = KFold { n_splits: kc.n_splits }.split(kc.n_samples)?
+            assert_folds_eq(folds, kc.folds)
+        }
+
+        for sc in fx.stratified_cases {
+            let folds = StratifiedKFold { n_splits: sc.n_splits }.split(sc.y)?
+            assert_folds_eq(folds, sc.folds)
+        }
+
+        for gc in fx.group_cases {
+            let folds = GroupKFold { n_splits: gc.n_splits }.split(gc.groups)?
+            assert_folds_eq(folds, gc.folds)
+        }
+
+        for lc in fx.logo_cases {
+            let folds = LeaveOneGroupOut {}.split(lc.groups)?
+            assert_folds_eq(folds, lc.folds)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1B: Error handling & zero-allocation fill_fold
+// ---------------------------------------------------------------------------
+
+test "splitters reject invalid n_splits and insufficient groups/classes" {
+    assert (try KFold { n_splits: 1u64 }.assign(10u64)) is .Err(.BadOption)
+    assert (try KFold { n_splits: 6u64 }.assign(5u64)) is .Err(.BadOption)
+
+    assert (try StratifiedKFold { n_splits: 1u64 }.assign([0u64, 1u64])) is .Err(.BadOption)
+    assert (try StratifiedKFold { n_splits: 3u64 }.assign([0u64, 0u64, 1u64, 1u64])) is .Err(.BadOption)
+
+    assert (try GroupKFold { n_splits: 1u64 }.assign([0u64, 1u64])) is .Err(.BadOption)
+    assert (try GroupKFold { n_splits: 4u64 }.assign([1u64, 1u64, 2u64, 3u64])) is .Err(.BadOption)
+
+    assert (try LeaveOneGroupOut {}.assign([])) is .Err(.BadOption)
+    assert (try LeaveOneGroupOut {}.assign([7u64, 7u64, 7u64])) is .Err(.BadOption)
+}
+
+test "FoldAssignment.fill_fold reuses buffers with zero allocations across folds" {
+    let assign = GroupKFold { n_splits: 4u64 }.assign([0u64, 0u64, 1u64, 2u64, 2u64, 3u64, 4u64, 4u64])?
+    let train = Vec.with_capacity<u64>(8u64)
+    let val = Vec.with_capacity<u64>(8u64)
+    let a0 = std.perf.heap_allocs()
+    for f in 0u64..assign.n_splits {
+        assign.fill_fold(f, mut train, mut val)?
+        assert train.len() + val.len() == 8u64
+    }
+    assert std.perf.heap_allocs() == a0
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1C: Property-based tests via std.Tape (VM engine with shrinking)
+// ---------------------------------------------------------------------------
+
+test "GroupKFold never leaks a group across train/val (unshuffled and shuffled)" (seed: u64, mut t: std.Tape) {
+    let n_samples = t.uint_span(10u64, 160u64)
+    let n_groups_avail = t.uint_span(2u64, 18u64)
+    let groups = Vec.with_capacity<u64>(n_samples)
+    // Guarantee all groups 0..n_groups_avail appear when n_samples >= n_groups_avail
+    let distinct = if n_groups_avail < n_samples { n_groups_avail } else { n_samples }
+    for g in 0u64..distinct {
+        groups.push(g * 13u64 + 7u64)
+    }
+    for _ in distinct..n_samples {
+        groups.push(t.pick(distinct) * 13u64 + 7u64)
+    }
+
+    let max_splits = if distinct < 8u64 { distinct } else { 8u64 }
+    let n_splits = t.uint_span(2u64, max_splits)
+
+    let folds = GroupKFold { n_splits }.split(groups)?
+    assert_valid_partition(folds, n_samples)
+    assert_no_group_leakage(folds, groups)
+
+    let folds_shuf = GroupKFold { n_splits, shuffle: true, seed }.split(groups)?
+    assert_valid_partition(folds_shuf, n_samples)
+    assert_no_group_leakage(folds_shuf, groups)
+
+    let logo_folds = LeaveOneGroupOut {}.split(groups)?
+    assert logo_folds.len() == distinct
+    assert_valid_partition(logo_folds, n_samples)
+    assert_no_group_leakage(logo_folds, groups)
+}
+
+test "KFold and StratifiedKFold produce valid balanced partitions" (seed: u64, mut t: std.Tape) {
+    let n_splits = t.uint_span(2u64, 7u64)
+    let n_samples = t.uint_span(n_splits * 2u64, 120u64)
+    let n_classes = t.uint_span(2u64, 5u64)
+
+    let y = Vec.with_capacity<u64>(n_samples)
+    // Ensure class 0 has at least n_splits members so StratifiedKFold is always well-defined
+    for _ in 0u64..n_splits {
+        y.push(0u64)
+    }
+    for _ in n_splits..n_samples {
+        y.push(t.pick(n_classes))
+    }
+
+    let kf_folds = KFold { n_splits, shuffle: true, seed }.split(n_samples)?
+    assert_valid_partition(kf_folds, n_samples)
+    // Fold val sizes differ by at most 1
+    let min_sz = kf_folds[0u64].val.len()
+    let max_sz = min_sz
+    for f in 1u64..n_splits {
+        let sz = kf_folds[f].val.len()
+        if sz < min_sz { min_sz = sz }
+        if sz > max_sz { max_sz = sz }
+    }
+    assert max_sz - min_sz <= 1u64
+
+    let skf_folds = StratifiedKFold { n_splits, shuffle: t.bool(), seed }.split(y)?
+    assert_valid_partition(skf_folds, n_samples)
+    // For every class c, its count across val folds differs by at most 1
+    for c in 0u64..n_classes {
+        let c_min = n_samples
+        let c_max: u64 = 0u64
+        for f in 0u64..n_splits {
+            let cnt: u64 = 0u64
+            for idx in skf_folds[f].val {
+                if y[idx] == c {
+                    cnt += 1u64
+                }
+            }
+            if cnt < c_min { c_min = cnt }
+            if cnt > c_max { c_max = cnt }
+        }
+        assert c_max - c_min <= 1u64
+    }
+}

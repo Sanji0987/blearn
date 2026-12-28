@@ -4,6 +4,7 @@ Pure-CPU, zero-`unsafe`, `scikit-learn`-compatible machine learning library writ
 
 ## Architecture Principles
 
+- **`scikit-learn`-level fidelity first (no silent narrowing):** Target real, general `scikit-learn` semantics, edge cases, and workloads. If any upstream feature, solver, or performance bar cannot be matched cleanly in Blood `v0.0.25`, document **why** explicitly rather than silently narrowing scope or inventing favorable test cases.
 - **Type-safe `Options` / fitted `Model` split:** calling `transform()` or `predict()` on an unfitted estimator is a compile-time error.
 - **Explicit typed failures (`fails { Error }`):** shape mismatches, `NaN`/`Inf`, singular matrices, and bad hyperparameters return structured errors rather than trapping.
 - **Zero `unsafe` & portable parallelism:** uses Blood's `std.simd`, `std.tasks.Tasks` (`PoolTasks` natively, `Tasks.Deterministic` on the VM, single-threaded on `wasm32`), and first-party Blood packages (`blas`, `csv`, `verify`).
@@ -24,7 +25,7 @@ blood lint
 ## Roadmap
 
 - [x] **Phase 0a:** Core `Matrix`/`MatView`, validation, stats/quantiles/ranking (`rankdata_average`, `argsort_f64`), and CSV loader (via `pkg/csv`)
-- [ ] **Phase 1:** Metrics (`r2_score`, `roc_auc_score`, `spearmanr`) and CV splitters (`KFold`, `StratifiedKFold`, `GroupKFold`, `LeaveOneGroupOut`)
+- [x] **Phase 1:** Metrics (`r2_score`, `roc_auc_score`, `spearmanr`) and CV splitters (`KFold`, `StratifiedKFold`, `GroupKFold`, `LeaveOneGroupOut`)
 - [ ] **Phase 2:** Preprocessing (`StandardScaler`, `PolynomialFeatures`) and type-safe `Pipeline`
 - [ ] **Phase 0b:** Pure-Blood `linalg` (`service Lapack`: Cholesky, QR, SVD/`lstsq`), `_loss`, and L-BFGS foundations
 - [ ] **Phase 3:** Linear models (`LinearRegression`, `Ridge`, `LogisticRegression`)

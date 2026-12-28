@@ -16,3 +16,8 @@ Head-to-head benchmarks comparing pure Blood (`blearn`, `--release`, zero `unsaf
 | **Phase 1a** | `blearn.metrics` | `roc_auc_score` (`100k`, binary) | **5.28 ms** | 22.73 ms (`sklearn.metrics.roc_auc_score`) | **4.3× faster** (single-pass tie-grouped) |
 | **Phase 1a** | `blearn.metrics` | `spearmanr` (`100k`, `f64`) | **9.25 ms** | 20.88 ms (`scipy.stats.spearmanr`) | **2.3× faster** |
 | **Phase 1a** | `blearn.metrics` | Peak RSS RAM (100k metrics suite) | **6.4 MiB** | 128.7 MiB | **20.1× less RAM** (`blood profile`: 0 findings) |
+| **Phase 1b** | `blearn.split` | `KFold(5)` (`100k` rows, 5-fold iter) | **0.179 ms** | 1.181 ms (`sklearn.model_selection.KFold`) | **6.6× faster** (0 allocs per fold via `fill_fold`) |
+| **Phase 1b** | `blearn.split` | `StratifiedKFold(5)` (`100k` rows, 4 classes) | **0.545 ms** | 7.322 ms (`sklearn.model_selection.StratifiedKFold`) | **13.4× faster** (O(n) CSR grouping + O(1) round-robin) |
+| **Phase 1b** | `blearn.split` | `GroupKFold(5)` (`100k` rows, 500 groups) | **1.15 ms** (`fill_fold`) / **1.19 ms** (`split`) | 7.249 ms (`sklearn.model_selection.GroupKFold`) | **6.1×–6.3× faster** (hash + O(G log G) group sort) |
+| **Phase 1b** | `blearn.split` | `LeaveOneGroupOut` (`100k` rows, 20 groups) | **1.91 ms** | 6.632 ms (`sklearn.model_selection.LeaveOneGroupOut`) | **3.5× faster** |
+| **Phase 1b** | `blearn.split` | Peak RSS RAM (100k split suite) | **8.4 MiB** | 122.8 MiB | **14.6× less RAM** (`blood profile`: 0 findings) |
