@@ -417,6 +417,88 @@ test "pairwise summation bounds large-N drift across R2, MSE, MAE, and Pearson" 
     assert approx_eq(pearsonr(yt, yp)?, 1.0, 0.0, 1e-14)
 }
 
+test "weighted R2 reference-point centering fixes catastrophic cancellation with tiny outlier weight" {
+    // Confirmed failing case: 16,384 samples at 9.999 with one 1-ULP perturbation weighted 1e-12.
+    // Exact mathematical R² = -1e-12 / 16383 = -6.103888176768602e-17.
+    let n: u64 = 16384u64
+    let actual = Vec.filled<f64>(n, 9.999)
+    actual[0u64] = 9.999000000000002
+    let predicted = Vec.filled<f64>(n, 9.999)
+    let weights = Vec.filled<f64>(n, 1.0)
+    weights[0u64] = 1e-12
+
+    let got = r2_score_weighted(actual, predicted, weights, R2Options {})?
+    let want = -1e-12 / 16383.0
+    assert approx_eq(got, want, 0.0, 1e-12)
+
+    // Same distribution with uniform weights (outlier at index 0): exact R² = -1 / 16383
+    let unit_w = Vec.filled<f64>(n, 1.0)
+    let got_unif = r2_score_weighted(actual, predicted, unit_w, R2Options {})?
+    assert approx_eq(got_unif, -1.0 / 16383.0, 0.0, 1e-12)
+    let got_unw = r2_score(actual, predicted)?
+    assert approx_eq(got_unw, -1.0 / 16383.0, 0.0, 1e-12)
+
+    // Exact prediction on the same tiny-weight distribution must still equal 1.0
+    assert r2_score_weighted(actual, actual, weights, R2Options {})? == 1.0
+
+    // Zero-weight extreme outlier must not corrupt constant-target detection or force_finite
+    let const_act = Vec.filled<f64>(n, 9.999)
+    const_act[1u64] = 1e50
+    let z_weights = Vec.filled<f64>(n, 1.0)
+    z_weights[1u64] = 0.0
+    assert r2_score_weighted(const_act, predicted, z_weights, R2Options { force_finite: true })? == 1.0
+    assert r2_score_weighted(const_act, predicted, z_weights, R2Options { force_finite: false })?.is_nan()
+    let bad_pred = Vec.filled<f64>(n, 10.0)
+    assert r2_score_weighted(const_act, bad_pred, z_weights, R2Options { force_finite: true })? == 0.0
+    assert r2_score_weighted(const_act, bad_pred, z_weights, R2Options { force_finite: false })? == std.f64.NEG_INFINITY
+
+    // Cancellation-sensitive Pearson correlation on huge-offset 1-ULP distribution
+    let small_n: u64 = 1024u64
+    let px = Vec.filled<f64>(small_n, 9.999)
+    px[0u64] = 9.999000000000002
+    let py_neg = Vec.filled<f64>(small_n, -9.999)
+    py_neg[0u64] = -9.999000000000002
+    assert approx_eq(pearsonr(px, px)?, 1.0, 0.0, 1e-12)
+    assert approx_eq(pearsonr(px, py_neg)?, -1.0, 0.0, 1e-12)
+}
+
+test "roc_curve compensated accumulation guarantees monotonicity and exact [0.0, 1.0] endpoints" {
+    // Non-dyadic, wide-dynamic-range weights in unsorted score order that previously caused
+    // sequential cum_tp / pairwise total_pos to drift above 1.0.
+    let n: u64 = 2000u64
+    let y = Vec.with_capacity<i64>(n)
+    let scores = Vec.with_capacity<f64>(n)
+    let weights = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let lbl = if i % 3u64 == 0u64 { 1i64 } else { 0i64 }
+        y.push(lbl)
+        // Scrambled score order so sorted order differs strongly from input order
+        let sc = (((i * 73u64 + 19u64) % 997u64).to_f64() / 997.0) + (if lbl == 1i64 { 0.15 } else { 0.0 })
+        scores.push(sc)
+        let w = if i % 11u64 == 0u64 { 1e-9 } else if i % 2u64 == 0u64 { 0.1 } else { 1.0 / 3.0 }
+        weights.push(w)
+    }
+
+    let curve = roc_curve(y, scores, .Some(weights))?
+    let k = curve.fpr.len()
+    assert k >= 2u64
+    assert curve.tpr.len() == k && curve.thresholds.len() == k
+    assert curve.fpr[0u64] == 0.0 && curve.tpr[0u64] == 0.0
+    assert curve.fpr[k - 1u64] == 1.0 && curve.tpr[k - 1u64] == 1.0
+    for i in 0u64..k {
+        assert curve.fpr[i] >= 0.0 && curve.fpr[i] <= 1.0
+        assert curve.tpr[i] >= 0.0 && curve.tpr[i] <= 1.0
+        if i > 0u64 {
+            assert curve.fpr[i] >= curve.fpr[i - 1u64]
+            assert curve.tpr[i] >= curve.tpr[i - 1u64]
+        }
+    }
+
+    let auc_w = roc_auc_score_weighted(y, scores, weights)?
+    let auc_p1 = roc_auc_score_partial(y, scores, 1.0, .Some(weights))?
+    assert approx_eq(auc_w, auc_p1, 1e-12, 1e-12)
+}
+
 test "scientific integration: grouped CSV -> uneven GroupKFold -> zero-realloc gather -> stats & metrics" {
     // End-to-end scientific workflow modeled on uneven grouped physical-sensor trials:
     // CSV with header, group column, 3 physical features, and continuous target + binary regime label.

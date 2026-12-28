@@ -3,11 +3,55 @@ namespace blearn.metrics
 priv const CORR_SAFE_SQ_LO: f64 = 1e-200
 priv const CORR_SAFE_SQ_HI: f64 = 1e200
 
-/// Overflow- and underflow-safe Pearson correlation via L-infinity deviation scaling and pairwise sums.
+/// Reference-centered, L-infinity-scaled, Neumaier-compensated Pearson correlation fallback.
 ///
-/// Mirrors `scipy.stats.pearsonr`'s max-deviation normalization while also pre-scaling inputs
-/// above `1e300` so `x[i] - mean` cannot overflow for any finite `f64` array, and dividing
-/// directly by `xmax`/`ymax` so subnormals down to `f64::MIN_POSITIVE * eps` do not overflow.
+/// Handles extreme scales (`1e±308`, subnormals down to `1e-315`), huge-offset near-constant
+/// inputs, and heavy cross-product cancellation without overflow, underflow, or rounding collapse.
+priv fn pearson_neumaier_core(
+    x: [f64],
+    pre_x: f64,
+    ref_x: f64,
+    dx_bar: f64,
+    xmax: f64,
+    y: [f64],
+    pre_y: f64,
+    ref_y: f64,
+    dy_bar: f64,
+    ymax: f64,
+) -> f64 fails { blearn.core.Error } {
+    let n = x.len()
+    let n_f = n.to_f64()
+    let xx_ns = blearn.core.NeumaierSum.new()
+    let yy_ns = blearn.core.NeumaierSum.new()
+    let xy_ns = blearn.core.NeumaierSum.new()
+    let dx_ns = blearn.core.NeumaierSum.new()
+    let dy_ns = blearn.core.NeumaierSum.new()
+    for i in 0u64..n {
+        let ux = ((x[i] * pre_x - ref_x) - dx_bar) / xmax
+        let uy = ((y[i] * pre_y - ref_y) - dy_bar) / ymax
+        dx_ns.add(ux)
+        dy_ns.add(uy)
+        xx_ns.add(ux * ux)
+        yy_ns.add(uy * uy)
+        xy_ns.add(ux * uy)
+    }
+    let sum_xx = xx_ns.finish()
+    let sum_yy = yy_ns.finish()
+    let sum_xy = xy_ns.finish()
+    let sum_dx = dx_ns.finish()
+    let sum_dy = dy_ns.finish()
+    let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
+    let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
+    let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
+    if s_xx <= 0.0 || s_yy <= 0.0 {
+        fail .BadOption
+    }
+    (s_xy / (s_xx.sqrt() * s_yy.sqrt())).clamp(-1.0, 1.0)
+}
+
+/// Overflow-, underflow-, and cancellation-safe Pearson correlation via reference-point centering
+/// and L-infinity deviation scaling (fast SIMD block-pairwise when well-conditioned, falling back
+/// to Neumaier compensation on cancellation or extreme subnormal reciprocals).
 priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error } {
     blearn.core.check_finite_slice(x)?
     blearn.core.check_finite_slice(y)?
@@ -26,18 +70,61 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
     }
 
     let n_f = n.to_f64()
-    let inv_n = 1.0 / n_f
     let pre_x = if blearn.core.max_abs_slice(x) > 1e300 { 0.25 } else { 1.0 }
     let pre_y = if blearn.core.max_abs_slice(y) > 1e300 { 0.25 } else { 1.0 }
 
-    let mx = blearn.core.pairwise_sum_scaled(x, pre_x * inv_n)
-    let my = blearn.core.pairwise_sum_scaled(y, pre_y * inv_n)
+    // Reference-point centering eliminates large-offset cancellation in shifted means;
+    // multiplying by `inv_n` after subtracting prevents overflow on asymmetric ~1e308 inputs.
+    let inv_n = 1.0 / n_f
+    let ref_x = x0 * pre_x
+    let ref_y = y0 * pre_y
+    let dx_sum0 = blearn.core.NeumaierSum.new()
+    let dy_sum0 = blearn.core.NeumaierSum.new()
+    for i in 0u64..n {
+        dx_sum0.add((x[i] * pre_x - ref_x) * inv_n)
+        dy_sum0.add((y[i] * pre_y - ref_y) * inv_n)
+    }
+    let dx_bar = dx_sum0.finish()
+    let dy_bar = dy_sum0.finish()
+
+    let approx_mx = ref_x + dx_bar
+    let approx_my = ref_y + dy_bar
+    let best_rx = ref_x
+    let best_ry = ref_y
+    let best_dx = (ref_x - approx_mx).abs()
+    let best_dy = (ref_y - approx_my).abs()
+    for i in 0u64..n {
+        let xp = x[i] * pre_x
+        let yp = y[i] * pre_y
+        let dist_x = (xp - approx_mx).abs()
+        let dist_y = (yp - approx_my).abs()
+        if dist_x < best_dx {
+            best_dx = dist_x
+            best_rx = xp
+        }
+        if dist_y < best_dy {
+            best_dy = dist_y
+            best_ry = yp
+        }
+    }
+    if best_rx != ref_x {
+        ref_x = best_rx
+        let ds = blearn.core.NeumaierSum.new()
+        for i in 0u64..n { ds.add((x[i] * pre_x - ref_x) * inv_n) }
+        dx_bar = ds.finish()
+    }
+    if best_ry != ref_y {
+        ref_y = best_ry
+        let ds = blearn.core.NeumaierSum.new()
+        for i in 0u64..n { ds.add((y[i] * pre_y - ref_y) * inv_n) }
+        dy_bar = ds.finish()
+    }
 
     let xmax = 0.0
     let ymax = 0.0
     for i in 0u64..n {
-        let dx = (x[i] * pre_x - mx).abs()
-        let dy = (y[i] * pre_y - my).abs()
+        let dx = ((x[i] * pre_x - ref_x) - dx_bar).abs()
+        let dy = ((y[i] * pre_y - ref_y) - dy_bar).abs()
         if dx > xmax { xmax = dx }
         if dy > ymax { ymax = dy }
     }
@@ -45,23 +132,27 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
         fail .BadOption
     }
 
-    let xx_pw = blearn.core.PairwiseSum.new()
-    let yy_pw = blearn.core.PairwiseSum.new()
-    let xy_pw = blearn.core.PairwiseSum.new()
-    let dx_pw = blearn.core.PairwiseSum.new()
-    let dy_pw = blearn.core.PairwiseSum.new()
-
-    // Fast block-pairwise SIMD path when reciprocal scales stay safely in normal f64 range
-    // (covers 1e-200..1e200 without subnormal reciprocal overflow); direct division outside.
+    // Fast block-pairwise SIMD path when reciprocals stay safely normal and no heavy cancellation occurs.
     if xmax >= 1e-200 && xmax <= 1e200 && ymax >= 1e-200 && ymax <= 1e200 {
         let inv_x = 1.0 / xmax
         let inv_y = 1.0 / ymax
         let px_v = std.simd.f64x4.splat(pre_x)
         let py_v = std.simd.f64x4.splat(pre_y)
-        let mx_v = std.simd.f64x4.splat(mx)
-        let my_v = std.simd.f64x4.splat(my)
+        let rx_v = std.simd.f64x4.splat(ref_x)
+        let ry_v = std.simd.f64x4.splat(ref_y)
+        let dxb_v = std.simd.f64x4.splat(dx_bar)
+        let dyb_v = std.simd.f64x4.splat(dy_bar)
         let ix_v = std.simd.f64x4.splat(inv_x)
         let iy_v = std.simd.f64x4.splat(inv_y)
+
+        let xx_pw = blearn.core.PairwiseSum.new()
+        let yy_pw = blearn.core.PairwiseSum.new()
+        let xy_pw = blearn.core.PairwiseSum.new()
+        let dx_ns = blearn.core.NeumaierSum4.new()
+        let dy_ns = blearn.core.NeumaierSum4.new()
+        let dx_tail = blearn.core.NeumaierSum.new()
+        let dy_tail = blearn.core.NeumaierSum.new()
+
         let i: u64 = 0u64
         while i < n {
             let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
@@ -71,19 +162,15 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
             let yy_v1 = std.simd.f64x4.splat(0.0)
             let xy_v0 = std.simd.f64x4.splat(0.0)
             let xy_v1 = std.simd.f64x4.splat(0.0)
-            let dx_v0 = std.simd.f64x4.splat(0.0)
-            let dx_v1 = std.simd.f64x4.splat(0.0)
-            let dy_v0 = std.simd.f64x4.splat(0.0)
-            let dy_v1 = std.simd.f64x4.splat(0.0)
             while i + 8u64 <= blk_end {
-                let ux0 = (std.simd.f64x4.load_slice(x, i) * px_v - mx_v) * ix_v
-                let uy0 = (std.simd.f64x4.load_slice(y, i) * py_v - my_v) * iy_v
-                let ux1 = (std.simd.f64x4.load_slice(x, i + 4u64) * px_v - mx_v) * ix_v
-                let uy1 = (std.simd.f64x4.load_slice(y, i + 4u64) * py_v - my_v) * iy_v
-                dx_v0 = dx_v0 + ux0
-                dx_v1 = dx_v1 + ux1
-                dy_v0 = dy_v0 + uy0
-                dy_v1 = dy_v1 + uy1
+                let ux0 = ((std.simd.f64x4.load_slice(x, i) * px_v - rx_v) - dxb_v) * ix_v
+                let uy0 = ((std.simd.f64x4.load_slice(y, i) * py_v - ry_v) - dyb_v) * iy_v
+                let ux1 = ((std.simd.f64x4.load_slice(x, i + 4u64) * px_v - rx_v) - dxb_v) * ix_v
+                let uy1 = ((std.simd.f64x4.load_slice(y, i + 4u64) * py_v - ry_v) - dyb_v) * iy_v
+                dx_ns.add(ux0)
+                dx_ns.add(ux1)
+                dy_ns.add(uy0)
+                dy_ns.add(uy1)
                 xx_v0 = std.simd.f64x4.fma(ux0, ux0, xx_v0)
                 xx_v1 = std.simd.f64x4.fma(ux1, ux1, xx_v1)
                 yy_v0 = std.simd.f64x4.fma(uy0, uy0, yy_v0)
@@ -93,10 +180,10 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
                 i += 8u64
             }
             while i + 4u64 <= blk_end {
-                let ux = (std.simd.f64x4.load_slice(x, i) * px_v - mx_v) * ix_v
-                let uy = (std.simd.f64x4.load_slice(y, i) * py_v - my_v) * iy_v
-                dx_v0 = dx_v0 + ux
-                dy_v0 = dy_v0 + uy
+                let ux = ((std.simd.f64x4.load_slice(x, i) * px_v - rx_v) - dxb_v) * ix_v
+                let uy = ((std.simd.f64x4.load_slice(y, i) * py_v - ry_v) - dyb_v) * iy_v
+                dx_ns.add(ux)
+                dy_ns.add(uy)
                 xx_v0 = std.simd.f64x4.fma(ux, ux, xx_v0)
                 yy_v0 = std.simd.f64x4.fma(uy, uy, yy_v0)
                 xy_v0 = std.simd.f64x4.fma(ux, uy, xy_v0)
@@ -105,13 +192,11 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
             let b_xx = (xx_v0 + xx_v1).reduce_add()
             let b_yy = (yy_v0 + yy_v1).reduce_add()
             let b_xy = (xy_v0 + xy_v1).reduce_add()
-            let b_dx = (dx_v0 + dx_v1).reduce_add()
-            let b_dy = (dy_v0 + dy_v1).reduce_add()
             while i < blk_end {
-                let ux = (x[i] * pre_x - mx) * inv_x
-                let uy = (y[i] * pre_y - my) * inv_y
-                b_dx += ux
-                b_dy += uy
+                let ux = ((x[i] * pre_x - ref_x) - dx_bar) * inv_x
+                let uy = ((y[i] * pre_y - ref_y) - dy_bar) * inv_y
+                dx_tail.add(ux)
+                dy_tail.add(uy)
                 b_xx = std.f64.fma(ux, ux, b_xx)
                 b_yy = std.f64.fma(uy, uy, b_yy)
                 b_xy = std.f64.fma(ux, uy, b_xy)
@@ -120,51 +205,34 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
             xx_pw.add(b_xx)
             yy_pw.add(b_yy)
             xy_pw.add(b_xy)
-            dx_pw.add(b_dx)
-            dy_pw.add(b_dy)
         }
-    } else {
-        let i: u64 = 0u64
-        while i < n {
-            let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
-            let b_xx = 0.0
-            let b_yy = 0.0
-            let b_xy = 0.0
-            let b_dx = 0.0
-            let b_dy = 0.0
-            while i < blk_end {
-                let ux = (x[i] * pre_x - mx) / xmax
-                let uy = (y[i] * pre_y - my) / ymax
-                b_dx += ux
-                b_dy += uy
-                b_xx = std.f64.fma(ux, ux, b_xx)
-                b_yy = std.f64.fma(uy, uy, b_yy)
-                b_xy = std.f64.fma(ux, uy, b_xy)
-                i += 1u64
+        let sum_xx = xx_pw.finish()
+        let sum_yy = yy_pw.finish()
+        let sum_xy = xy_pw.finish()
+        let dx_all = dx_ns.to_scalar()
+        dx_all.merge(dx_tail)
+        let dy_all = dy_ns.to_scalar()
+        dy_all.merge(dy_tail)
+        let sum_dx = dx_all.finish()
+        let sum_dy = dy_all.finish()
+        let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
+        let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
+        let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
+        if s_xx > 1e-6 * sum_xx && s_yy > 1e-6 * sum_yy && s_xy.is_finite() {
+            let norm = s_xx.sqrt() * s_yy.sqrt()
+            if s_xy.abs() >= 1e-4 * norm {
+                return (s_xy / norm).clamp(-1.0, 1.0)
             }
-            xx_pw.add(b_xx)
-            yy_pw.add(b_yy)
-            xy_pw.add(b_xy)
-            dx_pw.add(b_dx)
-            dy_pw.add(b_dy)
         }
     }
 
-    let sum_xx = xx_pw.finish()
-    let sum_yy = yy_pw.finish()
-    let sum_xy = xy_pw.finish()
-    let sum_dx = dx_pw.finish()
-    let sum_dy = dy_pw.finish()
-    let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
-    let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
-    let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
-    if s_xx <= 0.0 || s_yy <= 0.0 {
-        fail .BadOption
-    }
-    (s_xy / (s_xx.sqrt() * s_yy.sqrt())).clamp(-1.0, 1.0)
+    pearson_neumaier_core(x, pre_x, ref_x, dx_bar, xmax, y, pre_y, ref_y, dy_bar, ymax)?
 }
 
 /// Centered two-pass block-pairwise `2 × f64x4` SIMD Pearson correlation given precomputed means `(mx, my)`.
+///
+/// Uses cancellation guards on `s_xx`, `s_yy`, and `s_xy` so ill-conditioned or near-zero
+/// correlations fall back cleanly to reference-centered Neumaier compensation.
 priv fn pearson_centered_simd(x: [f64], mx: f64, y: [f64], my: f64) -> f64 fails { blearn.core.Error } {
     let n = x.len()
     let n_f = n.to_f64()
@@ -260,11 +328,24 @@ priv fn pearson_centered_simd(x: [f64], mx: f64, y: [f64], my: f64) -> f64 fails
     let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
     let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
     let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
-    if s_xx >= CORR_SAFE_SQ_LO && s_xx <= CORR_SAFE_SQ_HI && s_yy >= CORR_SAFE_SQ_LO && s_yy <= CORR_SAFE_SQ_HI && s_xy.is_finite() {
-        (s_xy / (s_xx.sqrt() * s_yy.sqrt())).clamp(-1.0, 1.0)
-    } else {
-        pearson_scaled_safe(x, y)?
+    let eps_x = 1e-18 * n_f * (mx * mx + 1.0)
+    let eps_y = 1e-18 * n_f * (my * my + 1.0)
+    if s_xx >= CORR_SAFE_SQ_LO
+        && s_xx <= CORR_SAFE_SQ_HI
+        && s_xx > eps_x
+        && s_xx > 1e-6 * sum_xx
+        && s_yy >= CORR_SAFE_SQ_LO
+        && s_yy <= CORR_SAFE_SQ_HI
+        && s_yy > eps_y
+        && s_yy > 1e-6 * sum_yy
+        && s_xy.is_finite()
+    {
+        let norm = s_xx.sqrt() * s_yy.sqrt()
+        if s_xy.abs() >= 1e-4 * norm {
+            return (s_xy / norm).clamp(-1.0, 1.0)
+        }
     }
+    pearson_scaled_safe(x, y)?
 }
 
 /// Pearson correlation coefficient (matches `scipy.stats.pearsonr(x, y).statistic`).
