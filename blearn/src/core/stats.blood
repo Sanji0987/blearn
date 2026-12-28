@@ -144,7 +144,9 @@ priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
         return 0.0
     }
     let n_f = n.to_f64()
-    let pre = if max_abs_slice(xs) > 1e307 { 0.25 } else { 1.0 }
+    // Power-of-two pre-scaling prevents `x[i] - mean` from overflowing on asymmetric ~1e308 inputs
+    // with zero rounding error.
+    let pre = if max_abs_slice(xs) > 1e300 { 0.25 } else { 1.0 }
 
     let mu_s = 0.0
     let inv_n = 1.0 / n_f
@@ -172,13 +174,68 @@ priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
     }
     let ss_u = sum_sq - (sum_diff * sum_diff) / n_f
     let clamped = if ss_u < 0.0 { 0.0 } else { ss_u }
-    (max_dev / pre) * (clamped / (n - ddof).to_f64()).sqrt()
+    // Multiply by `sqrt(...)` BEFORE dividing by `pre` so asymmetric distributions with
+    // `max_dev / pre > f64::MAX` (e.g., `[-1.5e308, 1.5e308, 1.5e308, 1.5e308]`) stay finite.
+    (max_dev * (clamped / (n - ddof).to_f64()).sqrt()) / pre
+}
+
+/// Overflow- and underflow-safe single-column variance fallback without copying the column.
+priv fn col_var_scaled_safe(x: MatView, col: u64, ddof: u64) -> f64 fails { Error } {
+    let n = x.rows
+    let first = x.data[col]
+    let all_eq = true
+    let max_abs = 0.0
+    for r in 0u64..n {
+        let v = x.data[r * x.ld + col]
+        if !v.is_finite() {
+            fail .NonFinite { index: r * x.cols + col }
+        }
+        if v != first {
+            all_eq = false
+        }
+        let av = v.abs()
+        if av > max_abs {
+            max_abs = av
+        }
+    }
+    if all_eq {
+        return 0.0
+    }
+    let n_f = n.to_f64()
+    let pre = if max_abs > 1e300 { 0.25 } else { 1.0 }
+    let inv_n = 1.0 / n_f
+    let mu_s = 0.0
+    for r in 0u64..n {
+        mu_s += (x.data[r * x.ld + col] * pre) * inv_n
+    }
+    let max_dev = 0.0
+    for r in 0u64..n {
+        let d = (x.data[r * x.ld + col] * pre - mu_s).abs()
+        if d > max_dev {
+            max_dev = d
+        }
+    }
+    if max_dev == 0.0 {
+        return 0.0
+    }
+    let sum_sq = 0.0
+    let sum_diff = 0.0
+    for r in 0u64..n {
+        let u = (x.data[r * x.ld + col] * pre - mu_s) / max_dev
+        sum_diff += u
+        sum_sq = std.f64.fma(u, u, sum_sq)
+    }
+    let ss_u = sum_sq - (sum_diff * sum_diff) / n_f
+    let clamped = if ss_u < 0.0 { 0.0 } else { ss_u }
+    let s = (max_dev * (clamped / (n - ddof).to_f64()).sqrt()) / pre
+    s * s
 }
 
 /// Variance of a finite slice with delta degrees of freedom `ddof` (matches `np.var(x, ddof=ddof)`).
 ///
-/// Uses the corrected two-pass Chan-Golub-LeVeque algorithm to prevent catastrophic cancellation
-/// on large-offset, low-variance inputs.
+/// Uses the corrected two-pass Chan-Golub-LeVeque algorithm on ordinary inputs and falls back to
+/// L-infinity-scaled accumulation when intermediate squares would overflow or underflow (e.g.,
+/// returning exact `1e308` on `[-1e154, 1e154]`).
 pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
     if xs.len() == 0u64 {
         fail .Empty
@@ -189,10 +246,12 @@ pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
 
     let mu = mean(xs)?
     let ss = sum_sq_dev_simd(xs, mu)
-    if !ss.is_finite() {
-        check_finite_slice(xs)?
+    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI {
+        ss / (xs.len() - ddof).to_f64()
+    } else {
+        let s = std_dev_scaled_safe(xs, ddof)?
+        s * s
     }
-    ss / (xs.len() - ddof).to_f64()
 }
 
 /// Standard deviation with delta degrees of freedom `ddof` (matches `np.std(x, ddof=ddof)`).
@@ -268,18 +327,14 @@ pub fn col_means_and_vars(x: MatView, ddof: u64) -> (Vec<f64>, Vec<f64>) fails {
         accum_var_row_simd(mut sum_sq, mut sum_diff, means, x.data, r * x.ld, cols)
     }
 
-    let any_non_finite = false
     for c in 0u64..cols {
         let sd = sum_diff[c]
         let ss = sum_sq[c] - (sd * sd) / n_f
-        if !ss.is_finite() {
-            any_non_finite = true
+        if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI {
+            sum_sq[c] = ss / denom
+        } else {
+            sum_sq[c] = col_var_scaled_safe(x, c, ddof)?
         }
-        let clamped = if ss < 0.0 { 0.0 } else { ss }
-        sum_sq[c] = clamped / denom
-    }
-    if any_non_finite {
-        check_finite_matrix(x)?
     }
     (move means, move sum_sq)
 }

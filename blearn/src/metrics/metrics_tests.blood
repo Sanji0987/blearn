@@ -266,6 +266,20 @@ test "metrics reject invalid inputs, weights, multiclass modes, and NaNs" {
     assert (try roc_auc_score_multiclass([0i64, 1i64, 2i64], p3, .Ovo, .Micro, .None)) is .Err(.BadOption)
     assert (try roc_auc_score_multiclass([0i64, 1i64, 2i64], p3, .Ovo, .Macro, .Some([1.0, 1.0, 1.0]))) is .Err(.BadOption)
 
+    // Multiclass ROC AUC must reject non-probability rows (row sum not close to 1.0, matching sklearn)
+    let p_sum_hi = blearn.core.MatView.from_slice(3u64, 3u64, [0.5, 0.3, 0.3, 0.2, 0.6, 0.2, 0.1, 0.2, 0.7])?
+    assert (try roc_auc_score_multiclass([0i64, 1i64, 2i64], p_sum_hi, .Ovr, .Macro, .None)) is .Err(.BadOption)
+    assert (try roc_auc_score_multiclass([0i64, 1i64, 2i64], p_sum_hi, .Ovo, .Macro, .None)) is .Err(.BadOption)
+    let p_sum_lo = blearn.core.MatView.from_slice(3u64, 3u64, [0.3333, 0.3333, 0.3333, 0.2, 0.6, 0.2, 0.1, 0.2, 0.7])?
+    assert (try roc_auc_score_multiclass([0i64, 1i64, 2i64], p_sum_lo, .Ovr, .Macro, .None)) is .Err(.BadOption)
+    let p_logits = blearn.core.MatView.from_slice(3u64, 3u64, [2.0, -1.0, 0.5, -0.5, 1.5, 0.1, 0.0, 0.0, 3.0])?
+    assert (try roc_auc_score_multiclass([0i64, 1i64, 2i64], p_logits, .Ovr, .Micro, .None)) is .Err(.BadOption)
+    let p_zeros = blearn.core.MatView.from_slice(3u64, 3u64, [0.0, 0.0, 0.0, 0.2, 0.6, 0.2, 0.1, 0.2, 0.7])?
+    assert (try roc_auc_score_multiclass([0i64, 1i64, 2i64], p_zeros, .Ovr, .Weighted, .None)) is .Err(.BadOption)
+    // Valid row sum within sklearn tolerance (1.0 +/- 1e-5) must succeed
+    let p_tol_ok = blearn.core.MatView.from_slice(3u64, 3u64, [0.7 + 1e-6, 0.2, 0.1, 0.2, 0.6, 0.2, 0.1, 0.2, 0.7])?
+    assert approx_eq(roc_auc_score_multiclass([0i64, 1i64, 2i64], p_tol_ok, .Ovr, .Macro, .None)?, 1.0, 1e-12, 1e-12)
+
     // Constant inputs for spearmanr / pearsonr fail cleanly instead of returning NaN
     assert (try spearmanr([5.0, 5.0, 5.0], [1.0, 2.0, 3.0])) is .Err(.BadOption)
     assert (try pearsonr([1.0, 2.0, 3.0], [2.0, 2.0, 2.0])) is .Err(.BadOption)
@@ -303,6 +317,150 @@ test "metrics numerical stability: pearsonr overflow/underflow, r2_score exact 1
     assert approx_eq(r2_score_weighted(const_y, const_y, frac_w, R2Options {})?, 1.0, 1e-12, 1e-12)
 
     assert approx_eq(mean_absolute_error([1e308, 1e308], [0.0, 0.0])?, 1e308, 1e295, 1e-12)
+
+    // MSE on [-1e154, 1e154] vs [0.0, 0.0]: intermediate sum 2e308 overflows, exact MSE = 1e308
+    let mse_154 = mean_squared_error([-1e154, 1e154], [0.0, 0.0])?
+    assert mse_154.is_finite() && approx_eq(mse_154, 1e308, 0.0, 1e-12)
+    let mse_sub154 = mean_squared_error([-1e-154, 1e-154], [0.0, 0.0])?
+    assert mse_sub154 > 0.0 && mse_sub154.is_finite() && approx_eq(mse_sub154, 1e-308, 0.0, 1e-12)
+    let mse_w154 = mean_squared_error_weighted([-1e154, 1e154], [0.0, 0.0], [1e200, 1e200])?
+    assert mse_w154.is_finite() && approx_eq(mse_w154, 1e308, 0.0, 1e-12)
+    let mse_wsub = mean_squared_error_weighted([-1e154, 1e154], [0.0, 0.0], [1e-200, 1e-200])?
+    assert mse_wsub.is_finite() && approx_eq(mse_wsub, 1e308, 0.0, 1e-12)
+
+    // Weighted ROC AUC, ROC curve, partial AUC, and multiclass OvR with extreme weights (1e200, 1e-200, mixed, 1e308, 1e-315)
+    let y_bin: [i64; 4] = [0i64, 0i64, 1i64, 1i64]
+    let s_bin: [f64; 4] = [0.1, 0.2, 0.8, 0.9]
+    assert approx_eq(roc_auc_score_weighted(y_bin, s_bin, [1e200, 1e200, 1e200, 1e200])?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(roc_auc_score_weighted(y_bin, s_bin, [1e-200, 1e-200, 1e-200, 1e-200])?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(roc_auc_score_weighted(y_bin, s_bin, [1e-200, 1e-200, 1e200, 1e200])?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(roc_auc_score_weighted(y_bin, s_bin, [1e308, 1e308, 1e308, 1e308])?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(roc_auc_score_weighted(y_bin, s_bin, [1e-315, 1e-315, 1e-315, 1e-315])?, 1.0, 1e-10, 1e-10)
+    assert approx_eq(roc_auc_score_partial(y_bin, s_bin, 0.5, .Some([1e200, 1e200, 1e200, 1e200]))?, 1.0, 1e-12, 1e-12)
+    assert approx_eq(roc_auc_score_partial(y_bin, s_bin, 0.5, .Some([1e-200, 1e-200, 1e-200, 1e-200]))?, 1.0, 1e-12, 1e-12)
+
+    let p3_w = blearn.core.MatView.from_slice(3u64, 3u64, [0.8, 0.1, 0.1, 0.1, 0.8, 0.1, 0.1, 0.1, 0.8])?
+    assert approx_eq(
+        roc_auc_score_multiclass([0i64, 1i64, 2i64], p3_w, .Ovr, .Weighted, .Some([1e200, 1e200, 1e200]))?,
+        1.0,
+        1e-12,
+        1e-12,
+    )
+    assert approx_eq(
+        roc_auc_score_multiclass([0i64, 1i64, 2i64], p3_w, .Ovr, .Micro, .Some([1e-200, 1e-200, 1e-200]))?,
+        1.0,
+        1e-12,
+        1e-12,
+    )
+
+    // Weighted R2 and MAE with extreme 1e200 / 1e-200 / 1e308 weights
+    assert approx_eq(
+        r2_score_weighted([1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0], [1e308, 1e308, 1e308, 1e308], R2Options {})?,
+        1.0,
+        1e-12,
+        1e-12,
+    )
+    assert approx_eq(
+        r2_score_weighted([1.0, 2.0, 3.0, 4.0], [1.5, 2.0, 2.5, 4.0], [1e-200, 1e-200, 1e-200, 1e-200], R2Options {})?,
+        r2_score([1.0, 2.0, 3.0, 4.0], [1.5, 2.0, 2.5, 4.0])?,
+        1e-12,
+        1e-12,
+    )
+    assert approx_eq(
+        mean_absolute_error_weighted([1.0, 3.0], [2.0, 5.0], [1e308, 1e308])?,
+        1.5,
+        1e-12,
+        1e-12,
+    )
+}
+
+test "scientific integration: grouped CSV -> uneven GroupKFold -> zero-realloc gather -> stats & metrics" {
+    // End-to-end scientific workflow modeled on uneven grouped physical-sensor trials:
+    // CSV with header, group column, 3 physical features, and continuous target + binary regime label.
+    let csv_text: [u8] =
+        "group_id,f_amp,f_freq,f_phase,target\n101,1.2,0.50,0.1,10.5\n101,1.4,0.52,0.2,11.2\n101,1.6,0.54,0.3,12.1\n101,1.8,0.56,0.4,13.0\n102,2.1,0.61,0.1,15.4\n102,2.3,0.63,0.2,16.1\n103,0.8,0.42,0.5,8.0\n103,0.9,0.44,0.6,8.6\n103,1.1,0.46,0.7,9.5\n104,3.0,0.75,0.2,21.0\n105,2.6,0.70,0.3,18.2\n105,2.8,0.72,0.4,19.4\n"
+
+    let tbl = blearn.core.parse_csv_bytes(csv_text, blearn.core.CsvOptions {})?
+    assert tbl.data.rows == 12u64 && tbl.data.cols == 5u64
+    let (xy_feat, y_target) = tbl.split_col(4u64)?
+    let g_col = xy_feat.col_to_vec(0u64)?
+    let groups = Vec.with_capacity<i64>(g_col.len())
+    for g in g_col {
+        groups.push(g.to_i64())
+    }
+
+    let assign = blearn.split.GroupKFold { n_splits: 3u64, shuffle: false, seed: 0u64 }.assign(groups)?
+    let tr_idx = Vec.with_capacity<u64>(12u64)
+    let va_idx = Vec.with_capacity<u64>(12u64)
+    let tr_buf = blearn.core.Matrix.zeros(12u64, xy_feat.cols)?
+    let tr_cap0 = tr_buf.data.cap()
+
+    let fold_r2_sum = 0.0
+    for f in 0u64..assign.n_splits {
+        assign.fill_fold(f, mut tr_idx, mut va_idx)?
+        // Strict zero-leakage invariant across groups
+        let tr_groups = Set.new<i64>()
+        for idx in tr_idx {
+            let _ = tr_groups.insert(groups[idx])
+        }
+        for idx in va_idx {
+            assert !tr_groups.contains(groups[idx])
+        }
+
+        // Reuse training feature buffer across uneven fold sizes without reallocating
+        xy_feat.view().take_rows_into(tr_idx, mut tr_buf)?
+        assert tr_buf.data.cap() == tr_cap0
+
+        let (mu, vr) = blearn.core.col_means_and_vars(tr_buf.view(), 0u64)?
+        assert mu.len() == 4u64 && vr.len() == 4u64
+        for v in vr {
+            assert v >= 0.0 && v.is_finite()
+        }
+
+        // Fit simple 1D linear regressor (slope = r * sy / sx) on training fold and score on validation fold
+        let tr_x = tr_buf.col_to_vec(1u64)?
+        let tr_y = Vec.with_capacity<f64>(tr_idx.len())
+        for idx in tr_idx { tr_y.push(y_target[idx]) }
+        let mx = blearn.core.mean(tr_x)?
+        let my = blearn.core.mean(tr_y)?
+        let sx = blearn.core.std_dev(tr_x, 0u64)?
+        let sy = blearn.core.std_dev(tr_y, 0u64)?
+        let slope = pearsonr(tr_x, tr_y)? * (sy / sx)
+        let intercept = my - slope * mx
+
+        let va_y = Vec.with_capacity<f64>(va_idx.len())
+        let va_x = Vec.with_capacity<f64>(va_idx.len())
+        let va_pred = Vec.with_capacity<f64>(va_idx.len())
+        let va_bin = Vec.with_capacity<i64>(va_idx.len())
+        for idx in va_idx {
+            let x1 = xy_feat.get(idx, 1u64)?
+            let yv = y_target[idx]
+            va_x.push(x1)
+            va_y.push(yv)
+            va_pred.push(slope * x1 + intercept)
+            va_bin.push(if yv >= 12.0 { 1i64 } else { -1i64 })
+        }
+        let fold_r2 = r2_score(va_y, va_pred)?
+        let fold_mse = mean_squared_error(va_y, va_pred)?
+        let va_var = blearn.core.variance(va_y, 0u64)?
+        // Exact algebraic identity: R^2 == 1 - MSE / Var(y)
+        assert approx_eq(fold_r2, 1.0 - fold_mse / va_var, 1e-12, 1e-12)
+        assert fold_r2 > 0.75 && fold_r2 <= 1.0
+        assert fold_mse < 0.5
+        fold_r2_sum += fold_r2
+        assert pearsonr(va_x, va_y)? > 0.98
+        assert spearmanr(va_x, va_y)? > 0.95
+        // When validation fold spans both high/low regimes, verify signed-label ROC AUC
+        let has_pos = false
+        let has_neg = false
+        for lbl in va_bin {
+            if lbl == 1i64 { has_pos = true } else { has_neg = true }
+        }
+        if has_pos && has_neg {
+            assert roc_auc_score(va_bin, va_pred)? > 0.95
+        }
+    }
+    assert fold_r2_sum / 3.0 > 0.85
 }
 
 // ---------------------------------------------------------------------------

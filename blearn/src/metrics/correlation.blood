@@ -27,8 +27,8 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
 
     let n_f = n.to_f64()
     let inv_n = 1.0 / n_f
-    let pre_x = if blearn.core.max_abs_slice(x) > 1e307 { 0.25 } else { 1.0 }
-    let pre_y = if blearn.core.max_abs_slice(y) > 1e307 { 0.25 } else { 1.0 }
+    let pre_x = if blearn.core.max_abs_slice(x) > 1e300 { 0.25 } else { 1.0 }
+    let pre_y = if blearn.core.max_abs_slice(y) > 1e300 { 0.25 } else { 1.0 }
 
     let mx = 0.0
     let my = 0.0

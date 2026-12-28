@@ -208,8 +208,9 @@ pub fn MatView.transpose(v: MatView) -> Matrix fails { Error } {
     Matrix { data: move out, rows: v.cols, cols: v.rows }
 }
 
-/// Gather rows specified by `indices` into an existing caller-owned buffer `dst` (resizing it
-/// to `indices.len() × v.cols`, reusing allocation when capacity is sufficient).
+/// Gather rows specified by `indices` into an existing caller-owned buffer `dst`, resizing its
+/// logical length to `indices.len() × v.cols` without reallocating whenever `dst.data.cap()`
+/// is already sufficient (ideal for uneven cross-validation folds).
 pub fn MatView.take_rows_into(v: MatView, indices: [u64], mut dst: Matrix) fails { Error } {
     for idx in indices {
         if idx >= v.rows {
@@ -218,8 +219,18 @@ pub fn MatView.take_rows_into(v: MatView, indices: [u64], mut dst: Matrix) fails
     }
     let out_rows = indices.len()
     let total = checked_size(out_rows, v.cols)?
-    if dst.data.len() != total {
-        dst.data = Vec.filled<f64>(total, 0.0)
+    let cur_len = dst.data.len()
+    if total < cur_len {
+        dst.data.truncate(total)
+    } else if total > cur_len {
+        if dst.data.cap() < total {
+            dst.data = Vec.filled<f64>(total, 0.0)
+        } else {
+            let extra = total - cur_len
+            for _ in 0u64..extra {
+                dst.data.push(0.0)
+            }
+        }
     }
     if v.cols > 0u64 {
         for out_r in 0u64..out_rows {

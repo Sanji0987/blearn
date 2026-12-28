@@ -21,12 +21,14 @@ pub enum MultiOutput {
     VarianceWeighted
 }
 
-/// Validate optional `sample_weight` slice: matching length, finite, non-negative, positive sum.
-pub fn validate_sample_weight(sw: [f64], expected_len: u64) -> f64 fails { blearn.core.Error } {
+/// Validate `sample_weight` and return `(max_w, scaled_sum)` where `scaled_sum = sum(w / max_w)`
+/// is guaranteed finite in `[1.0, expected_len]` for any valid positive finite weights across the
+/// entire `f64` exponent range (including `1e200`, `1e-200`, and `1e308`).
+pub fn validate_sample_weight_scale(sw: [f64], expected_len: u64) -> (f64, f64) fails { blearn.core.Error } {
     if sw.len() != expected_len {
         fail .Shape { expected: expected_len, actual: sw.len() }
     }
-    let total = 0.0
+    let max_w = 0.0
     for i in 0u64..expected_len {
         let w = sw[i]
         if !w.is_finite() {
@@ -35,12 +37,27 @@ pub fn validate_sample_weight(sw: [f64], expected_len: u64) -> f64 fails { blear
         if w < 0.0 {
             fail .BadOption
         }
-        total += w
+        if w > max_w {
+            max_w = w
+        }
     }
-    if total <= 0.0 || !total.is_finite() {
+    if max_w <= 0.0 {
         fail .BadOption
     }
-    total
+    let scaled_sum = 0.0
+    for i in 0u64..expected_len {
+        let w = sw[i]
+        if w > 0.0 {
+            scaled_sum += w / max_w
+        }
+    }
+    (max_w, scaled_sum)
+}
+
+/// Validate optional `sample_weight` slice: matching length, finite, non-negative, positive sum.
+pub fn validate_sample_weight(sw: [f64], expected_len: u64) -> f64 fails { blearn.core.Error } {
+    let (max_w, scaled_sum) = validate_sample_weight_scale(sw, expected_len)?
+    scaled_sum * max_w
 }
 
 /// Apply `force_finite` policy when denominator is zero.
@@ -80,7 +97,7 @@ priv fn r2_unweighted_scaled(
 
     let max_t = blearn.core.max_abs_slice(y_true)
     let max_p = blearn.core.max_abs_slice(y_pred)
-    let pre = if max_t > 1e307 || max_p > 1e307 { 0.25 } else { 1.0 }
+    let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
 
     let mu_s = 0.0
     let inv_n = 1.0 / n_f
@@ -111,11 +128,11 @@ priv fn r2_unweighted_scaled(
         ss_tot_u = std.f64.fma(dt, dt, ss_tot_u)
     }
     let denom_u = ss_tot_u - (sum_dev_u * sum_dev_u) / n_f
-    let true_scale_t = scale_t / pre
-    let raw_denom = denom_u * true_scale_t * true_scale_t
     if denom_u <= 0.0 {
         return (r2_zero_denom(scale_r, force_finite), 0.0)
     }
+    let root_denom = (scale_t * denom_u.sqrt()) / pre
+    let raw_denom = root_denom * root_denom
     if scale_r == 0.0 {
         return (1.0, raw_denom)
     }
@@ -193,7 +210,7 @@ priv fn r2_weighted_scaled(
     let n = y_true.len()
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
-    let w_sum = validate_sample_weight(sample_weight, n)?
+    let (max_w, w_scaled_sum) = validate_sample_weight_scale(sample_weight, n)?
 
     // Exact constant-target check across active (w > 0) samples prevents weighted-mean ULP drift.
     let has_active = false
@@ -218,13 +235,14 @@ priv fn r2_weighted_scaled(
 
     let max_t = blearn.core.max_abs_slice(y_true)
     let max_p = blearn.core.max_abs_slice(y_pred)
-    let pre = if max_t > 1e307 || max_p > 1e307 { 0.25 } else { 1.0 }
+    let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
 
     let mu_s = 0.0
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
-            mu_s += (y_true[i] * pre) * (w / w_sum)
+            let wn = (w / max_w) / w_scaled_sum
+            mu_s += (y_true[i] * pre) * wn
         }
     }
 
@@ -251,7 +269,7 @@ priv fn r2_weighted_scaled(
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
-            let wn = w / w_sum
+            let wn = (w / max_w) / w_scaled_sum
             let dt = (y_true[i] * pre - mu_s) / scale_t
             wn_sum += wn
             sum_dev_u += wn * dt
@@ -259,11 +277,13 @@ priv fn r2_weighted_scaled(
         }
     }
     let denom_u = ss_tot_u - (sum_dev_u * sum_dev_u) / wn_sum
-    let true_scale_t = scale_t / pre
-    let raw_denom = denom_u * w_sum * true_scale_t * true_scale_t
     if denom_u <= 0.0 {
         return (r2_zero_denom(scale_r, force_finite), 0.0)
     }
+    // Use normalized variance weight (`denom_u * scale^2`) so multioutput VarianceWeighted works
+    // even when `max_w` is `1e200` or `1e-200` (common factor `w_sum` cancels across outputs).
+    let root_denom = (scale_t * denom_u.sqrt()) / pre
+    let raw_denom = root_denom * root_denom
     if scale_r == 0.0 {
         return (1.0, raw_denom)
     }
@@ -272,7 +292,7 @@ priv fn r2_weighted_scaled(
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
-            let wn = w / w_sum
+            let wn = (w / max_w) / w_scaled_sum
             let dr = (y_true[i] * pre - y_pred[i] * pre) / scale_r
             ss_res_u = std.f64.fma(wn * dr, dr, ss_res_u)
         }
@@ -373,7 +393,9 @@ priv fn r2_weighted_core(
         && ss_res <= REG_SAFE_SQ_HI
         && ss_res.is_finite()
     {
-        (1.0 - ss_res / denom, denom)
+        // Return normalized variance weight (`denom / w_sum`) matching `r2_weighted_scaled` so
+        // fast-path and scaled-path columns combine consistently in `VarianceWeighted` multioutput.
+        (1.0 - ss_res / denom, denom / w_sum)
     } else {
         r2_weighted_scaled(y_true, y_pred, sample_weight, force_finite)?
     }
@@ -435,7 +457,7 @@ priv fn r2_multi_eval(
         fail .BadOption
     }
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight(sw, y_true.rows)?
+        let _ = validate_sample_weight_scale(sw, y_true.rows)?
     }
 
     let n_out = y_true.cols
@@ -471,18 +493,26 @@ pub fn r2_score_multi(
             acc / n_out.to_f64()
         }
         .VarianceWeighted => {
-            let w_sum = 0.0
-            for d in denoms { w_sum += d }
-            if w_sum <= 0.0 {
+            let max_d = 0.0
+            for d in denoms {
+                if d > max_d { max_d = d }
+            }
+            if max_d <= 0.0 || !max_d.is_finite() {
                 // Matches sklearn: fall back to uniform average when all outputs are constant.
                 let acc = 0.0
                 for s in scores { acc += s }
                 acc / n_out.to_f64()
             } else {
+                let w_sum = 0.0
+                for d in denoms {
+                    if d > 0.0 {
+                        w_sum += d / max_d
+                    }
+                }
                 let acc = 0.0
                 for c in 0u64..n_out {
                     if denoms[c] > 0.0 {
-                        acc += scores[c] * (denoms[c] / w_sum)
+                        acc += scores[c] * ((denoms[c] / max_d) / w_sum)
                     }
                 }
                 acc
@@ -491,7 +521,39 @@ pub fn r2_score_multi(
     }
 }
 
+/// Overflow- and underflow-safe unweighted MSE fallback via L-infinity error scaling.
+priv fn mse_unweighted_scaled(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.core.Error } {
+    blearn.core.check_finite_slice(y_true)?
+    blearn.core.check_finite_slice(y_pred)?
+    let n = y_true.len()
+    let max_t = blearn.core.max_abs_slice(y_true)
+    let max_p = blearn.core.max_abs_slice(y_pred)
+    let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
+
+    let scale = 0.0
+    for i in 0u64..n {
+        let d = (y_true[i] * pre - y_pred[i] * pre).abs()
+        if d > scale {
+            scale = d
+        }
+    }
+    if scale == 0.0 {
+        return 0.0
+    }
+    let sum_sq_u = 0.0
+    for i in 0u64..n {
+        let u = (y_true[i] * pre - y_pred[i] * pre) / scale
+        sum_sq_u = std.f64.fma(u, u, sum_sq_u)
+    }
+    let rmse = (scale * (sum_sq_u / n.to_f64()).sqrt()) / pre
+    rmse * rmse
+}
+
 /// Mean squared error (matches `sklearn.metrics.mean_squared_error`).
+///
+/// Uses a fast `f64x4` SIMD path on ordinary inputs and falls back to L-infinity-scaled
+/// accumulation when intermediate squares would overflow or underflow (e.g., returning exact
+/// `1e308` for `[-1e154, 1e154]` against `[0.0, 0.0]`).
 pub fn mean_squared_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.core.Error } {
     let n = y_true.len()
     if n == 0u64 {
@@ -515,14 +577,16 @@ pub fn mean_squared_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.co
         i += 1u64
     }
 
-    if !total.is_finite() {
-        blearn.core.check_finite_slice(y_true)?
-        blearn.core.check_finite_slice(y_pred)?
+    if total >= REG_SAFE_SQ_LO && total <= REG_SAFE_SQ_HI {
+        total / n.to_f64()
+    } else {
+        mse_unweighted_scaled(y_true, y_pred)?
     }
-    total / n.to_f64()
 }
 
 /// Sample-weighted mean squared error (`sklearn.metrics.mean_squared_error(..., sample_weight=...)`).
+///
+/// Overflow- and underflow-safe across both extreme target scales and extreme sample weights.
 pub fn mean_squared_error_weighted(
     y_true: [f64],
     y_pred: [f64],
@@ -537,17 +601,35 @@ pub fn mean_squared_error_weighted(
     }
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
-    let w_sum = validate_sample_weight(sample_weight, n)?
+    let (max_w, w_scaled_sum) = validate_sample_weight_scale(sample_weight, n)?
 
-    let total = 0.0
+    let max_t = blearn.core.max_abs_slice(y_true)
+    let max_p = blearn.core.max_abs_slice(y_pred)
+    let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
+
+    let scale = 0.0
+    for i in 0u64..n {
+        if sample_weight[i] > 0.0 {
+            let d = (y_true[i] * pre - y_pred[i] * pre).abs()
+            if d > scale {
+                scale = d
+            }
+        }
+    }
+    if scale == 0.0 {
+        return 0.0
+    }
+    let total_u = 0.0
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
-            let d = y_true[i] - y_pred[i]
-            total = std.f64.fma(d * d, w / w_sum, total)
+            let wn = (w / max_w) / w_scaled_sum
+            let u = (y_true[i] * pre - y_pred[i] * pre) / scale
+            total_u = std.f64.fma(u * u, wn, total_u)
         }
     }
-    total
+    let rmse = (scale * total_u.sqrt()) / pre
+    rmse * rmse
 }
 
 /// Per-output mean squared errors (`multioutput="raw_values"`).
@@ -565,7 +647,7 @@ pub fn mean_squared_error_multi_raw(
         fail .Shape { expected: y_true.cols, actual: y_pred.cols }
     }
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight(sw, y_true.rows)?
+        let _ = validate_sample_weight_scale(sw, y_true.rows)?
     }
     let out = Vec.with_capacity<f64>(y_true.cols)
     for c in 0u64..y_true.cols {
@@ -645,13 +727,13 @@ pub fn mean_absolute_error_weighted(
     }
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
-    let w_sum = validate_sample_weight(sample_weight, n)?
+    let (max_w, w_scaled_sum) = validate_sample_weight_scale(sample_weight, n)?
 
     let total = 0.0
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
-            let wn = w / w_sum
+            let wn = (w / max_w) / w_scaled_sum
             total += (y_true[i] * wn - y_pred[i] * wn).abs()
         }
     }
@@ -673,7 +755,7 @@ pub fn mean_absolute_error_multi_raw(
         fail .Shape { expected: y_true.cols, actual: y_pred.cols }
     }
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight(sw, y_true.rows)?
+        let _ = validate_sample_weight_scale(sw, y_true.rows)?
     }
     let out = Vec.with_capacity<f64>(y_true.cols)
     for c in 0u64..y_true.cols {

@@ -135,7 +135,9 @@ pub fn roc_auc_score(y_true: [i64], y_score: [f64]) -> f64 fails { blearn.core.E
 /// Sample-weighted binary ROC AUC matching `sklearn.metrics.roc_auc_score(..., sample_weight=...)`.
 ///
 /// Drops zero-weight samples before ranking and rejects negative weights, non-finite weights,
-/// or inputs where either positive or negative effective weight is zero.
+/// or inputs where either positive or negative effective weight is zero. Normalizes positive and
+/// negative weights independently by their class maxima so extreme weights (`1e200`, `1e-200`,
+/// `1e308`, or mixed scales) never overflow or underflow intermediate products.
 pub fn roc_auc_score_weighted(
     y_true: [i64],
     y_score: [f64],
@@ -146,29 +148,57 @@ pub fn roc_auc_score_weighted(
         fail .Shape { expected: n, actual: y_score.len() }
     }
     let (_, pos_label) = find_binary_labels(y_true)?
-    let _ = validate_sample_weight(sample_weight, n)?
+    if sample_weight.len() != n {
+        fail .Shape { expected: n, actual: sample_weight.len() }
+    }
 
-    let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
-    let total_pos_w = 0.0
-    let total_neg_w = 0.0
+    let max_pos_w = 0.0
+    let max_neg_w = 0.0
     for i in 0u64..n {
         let s = y_score[i]
         if !s.is_finite() {
             fail .NonFinite { index: i }
         }
         let w = sample_weight[i]
+        if !w.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        if w < 0.0 {
+            fail .BadOption
+        }
         if w > 0.0 {
             if y_true[i] == pos_label {
-                total_pos_w += w
-                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 1u8 })
+                if w > max_pos_w { max_pos_w = w }
             } else {
-                total_neg_w += w
-                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 0u8 })
+                if w > max_neg_w { max_neg_w = w }
             }
         }
     }
-    if total_pos_w <= 0.0 || total_neg_w <= 0.0 {
+    if max_pos_w <= 0.0 || max_neg_w <= 0.0 {
         fail .BadOption
+    }
+
+    let use_mul_pos = max_pos_w >= 1e-200 && max_pos_w <= 1e200
+    let use_mul_neg = max_neg_w >= 1e-200 && max_neg_w <= 1e200
+    let inv_pos = if use_mul_pos { 1.0 / max_pos_w } else { 0.0 }
+    let inv_neg = if use_mul_neg { 1.0 / max_neg_w } else { 0.0 }
+
+    let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
+    let total_pos_w = 0.0
+    let total_neg_w = 0.0
+    for i in 0u64..n {
+        let w = sample_weight[i]
+        if w > 0.0 {
+            if y_true[i] == pos_label {
+                let ws = if use_mul_pos { w * inv_pos } else { w / max_pos_w }
+                total_pos_w += ws
+                pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 1u8 })
+            } else {
+                let ws = if use_mul_neg { w * inv_neg } else { w / max_neg_w }
+                total_neg_w += ws
+                pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 0u8 })
+            }
+        }
     }
 
     pairs.sort_unstable_by { a, b =>
@@ -203,7 +233,7 @@ pub fn roc_auc_score_weighted(
         start = end
     }
 
-    concordant / (total_pos_w * total_neg_w)
+    (concordant / (total_pos_w * total_neg_w)).clamp(0.0, 1.0)
 }
 
 /// Compute the binary ROC curve (`fpr`, `tpr`, `thresholds`) matching `sklearn.metrics.roc_curve`
@@ -219,12 +249,13 @@ pub fn roc_curve(
     }
     let (_, pos_label) = find_binary_labels(y_true)?
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight(sw, n)?
+        if sw.len() != n {
+            fail .Shape { expected: n, actual: sw.len() }
+        }
     }
 
-    let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
-    let total_pos = 0.0
-    let total_neg = 0.0
+    let max_pos_w = 0.0
+    let max_neg_w = 0.0
     for i in 0u64..n {
         let s = y_score[i]
         if !s.is_finite() {
@@ -232,20 +263,48 @@ pub fn roc_curve(
         }
         let w = match sample_weight {
             .None => 1.0
+            .Some(sw) => {
+                let wi = sw[i]
+                if !wi.is_finite() {
+                    fail .NonFinite { index: i }
+                }
+                if wi < 0.0 {
+                    fail .BadOption
+                }
+                wi
+            }
+        }
+        if w > 0.0 {
+            if y_true[i] == pos_label {
+                if w > max_pos_w { max_pos_w = w }
+            } else {
+                if w > max_neg_w { max_neg_w = w }
+            }
+        }
+    }
+    if max_pos_w <= 0.0 || max_neg_w <= 0.0 {
+        fail .BadOption
+    }
+
+    let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
+    let total_pos = 0.0
+    let total_neg = 0.0
+    for i in 0u64..n {
+        let w = match sample_weight {
+            .None => 1.0
             .Some(sw) => sw[i]
         }
         if w > 0.0 {
             if y_true[i] == pos_label {
-                total_pos += w
-                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 1u8 })
+                let ws = w / max_pos_w
+                total_pos += ws
+                pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 1u8 })
             } else {
-                total_neg += w
-                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 0u8 })
+                let ws = w / max_neg_w
+                total_neg += ws
+                pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 0u8 })
             }
         }
-    }
-    if total_pos <= 0.0 || total_neg <= 0.0 {
-        fail .BadOption
     }
 
     // Sort descending by score so cumulative sums trace thresholds from +Inf down to min(score).
@@ -360,8 +419,10 @@ pub fn roc_auc_score_multiclass(
     if n != y_score.rows {
         fail .Shape { expected: n, actual: y_score.rows }
     }
+    let sw_max_w = 1.0
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight(sw, n)?
+        let (mw, _) = validate_sample_weight_scale(sw, n)?
+        sw_max_w = mw
     }
 
     // Collect sorted unique classes.
@@ -379,6 +440,19 @@ pub fn roc_auc_score_multiclass(
     }
     if y_score.cols != k {
         fail .Shape { expected: k, actual: y_score.cols }
+    }
+
+    // Validate probability row sums matching `sklearn._multiclass_roc_auc_score`:
+    // `np.isclose(1.0, y_score.sum(axis=1), rtol=1e-5, atol=1e-8)`.
+    for i in 0u64..n {
+        let row_off = i * y_score.ld
+        let row_sum = 0.0
+        for c in 0u64..k {
+            row_sum += y_score.data[row_off + c]
+        }
+        if !row_sum.is_finite() || (1.0 - row_sum).abs() > 1e-8 + 1e-5 * row_sum.abs() {
+            fail .BadOption
+        }
     }
 
     match mode {
@@ -474,7 +548,7 @@ pub fn roc_auc_score_multiclass(
                     if is_pos {
                         cls_w += match sample_weight {
                             .None => 1.0
-                            .Some(sw) => sw[i]
+                            .Some(sw) => sw[i] / sw_max_w
                         }
                     }
                 }

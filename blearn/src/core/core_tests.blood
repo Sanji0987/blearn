@@ -273,6 +273,31 @@ test "core numerical stability across extreme scales (overflow, underflow, subno
     let want_sd_sub = root_two_thirds * 1e-315
     assert approx_eq(std_dev([-1e-315, 0.0, 1e-315], 0u64)?, want_sd_sub, 0.0, 1e-8)
 
+    // Extreme asymmetric distribution where max_dev = 2.25e308 > f64::MAX, yet true std is finite:
+    // std([-1.5e308, 1.5e308, 1.5e308, 1.5e308], ddof=0) = sqrt(1.6875) * 1e308 = 1.299038105676658e308
+    let asym_sd = std_dev([-1.5e308, 1.5e308, 1.5e308, 1.5e308], 0u64)?
+    assert asym_sd.is_finite()
+    assert approx_eq(asym_sd, 1.299038105676658e308, 0.0, 1e-12)
+    let ddof1_sd = std_dev([-1.2e308, 1.2e308], 1u64)?
+    assert ddof1_sd.is_finite()
+    assert approx_eq(ddof1_sd, 1.2e308 * (2.0f64).sqrt(), 0.0, 1e-12)
+
+    // Variance & col_means_and_vars on [-1e154, 1e154]: intermediate sum 2e308 overflows, true var = 1e308
+    let v_154 = variance([-1e154, 1e154], 0u64)?
+    assert v_154.is_finite()
+    assert approx_eq(v_154, 1e308, 0.0, 1e-12)
+    let v_sub154 = variance([-1e-154, 1e-154], 0u64)?
+    assert v_sub154 > 0.0 && v_sub154.is_finite()
+    assert approx_eq(v_sub154, 1e-308, 0.0, 1e-12)
+
+    let ext_mat = Matrix.new(2u64, 3u64, [-1e154, -1e-154, 5.0, 1e154, 1e-154, 7.0])?
+    let (cm, cv) = col_means_and_vars(ext_mat.view(), 0u64)?
+    assert approx_eq(cm[0u64], 0.0, 1e-12, 1e-12)
+    assert cv[0u64].is_finite() && approx_eq(cv[0u64], 1e308, 0.0, 1e-12)
+    assert cv[1u64].is_finite() && approx_eq(cv[1u64], 1e-308, 0.0, 1e-12)
+    assert approx_eq(cm[2u64], 6.0, 1e-12, 1e-12)
+    assert approx_eq(cv[2u64], 1.0, 1e-12, 1e-12)
+
     // quantile on full f64 spread [-1e308, 1e308] must not overflow (hi - lo)
     let q50 = quantile([-1e308, 1e308], 0.5)?
     assert q50.is_finite()
@@ -285,6 +310,46 @@ test "core numerical stability across extreme scales (overflow, underflow, subno
     assert is_constant_feature(1e300, 1e170, 2u64)
     assert !is_constant_feature(std.f64.INFINITY, 1e170, 2u64)
     assert is_constant_feature(0.0, 1e170, 2u64)
+}
+
+test "MatView.take_rows_into reuses allocation without reallocating across uneven fold sizes" {
+    let rows: u64 = 12u64
+    let cols: u64 = 4u64
+    let raw = Vec.with_capacity<f64>(rows * cols)
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            raw.push((r * 10u64 + c).to_f64())
+        }
+    }
+    let m = Matrix.new(rows, cols, move raw)?
+    let dst = Matrix.zeros(10u64, cols)?
+    let cap0 = dst.data.cap()
+
+    // Shrink -> regrow -> shrink -> full capacity: capacity must remain unchanged (0 reallocations).
+    let idx_6: [u64; 6] = [11u64, 0u64, 5u64, 2u64, 9u64, 4u64]
+    m.view().take_rows_into(idx_6, mut dst)?
+    assert dst.rows == 6u64 && dst.cols == cols && dst.data.len() == 24u64
+    assert dst.data.cap() == cap0
+    assert dst.get(0u64, 3u64)? == 113.0
+    assert dst.get(5u64, 2u64)? == 42.0
+
+    let idx_9: [u64; 9] = [1u64, 3u64, 5u64, 7u64, 9u64, 11u64, 0u64, 2u64, 4u64]
+    m.view().take_rows_into(idx_9, mut dst)?
+    assert dst.rows == 9u64 && dst.cols == cols && dst.data.len() == 36u64
+    assert dst.data.cap() == cap0
+    assert dst.get(8u64, 1u64)? == 41.0
+
+    let idx_3: [u64; 3] = [8u64, 6u64, 10u64]
+    m.view().take_rows_into(idx_3, mut dst)?
+    assert dst.rows == 3u64 && dst.cols == cols && dst.data.len() == 12u64
+    assert dst.data.cap() == cap0
+    assert dst.get(2u64, 0u64)? == 100.0
+
+    let idx_10: [u64; 10] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64]
+    m.view().take_rows_into(idx_10, mut dst)?
+    assert dst.rows == 10u64 && dst.cols == cols && dst.data.len() == 40u64
+    assert dst.data.cap() == cap0
+    assert dst.get(9u64, 3u64)? == 93.0
 }
 
 test "CsvTable.split_col separates features and target" {
