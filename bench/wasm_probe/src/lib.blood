@@ -1,0 +1,151 @@
+namespace blearn.wasm_probe
+
+// Freestanding WASM exports wrapping real `blearn.core`, `blearn.metrics`, `blearn.split`, and `blas.Ref`.
+//
+// ABI notes:
+// - Blood slices `[T]` cross `wasm32` C ABI as `(ptr: i32, len: i32)` element counts.
+// - All exports are non-generic, infallible (`no fails`), and return `NaN` or `u64.MAX` on error.
+
+@overflow(wrap)
+priv fn sum_weighted_f64(xs: [f64]) -> f64 {
+    let s = 0.0
+    for i in 0u64..xs.len() {
+        s += xs[i] * (((i % 17u64) + 1u64).to_f64() * 0.125)
+    }
+    s
+}
+
+priv fn col_mean_var_sum_inner(data: [f64], rows: u64, cols: u64) -> f64 fails { blearn.core.Error } {
+    let view = blearn.core.MatView.from_slice(rows, cols, data)?
+    let (mu, vr) = blearn.core.col_means_and_vars(view, 0u64)?
+    sum_weighted_f64(mu) + sum_weighted_f64(vr)
+}
+
+priv fn csv_parse_sum_inner(bytes: [u8]) -> f64 fails { blearn.core.Error } {
+    let tbl = blearn.core.parse_csv_bytes(bytes, blearn.core.CsvOptions {})?
+    let take = if tbl.data.data.len() < 2000u64 { tbl.data.data.len() } else { 2000u64 }
+    sum_weighted_f64(tbl.data.data[0u64..take])
+}
+
+@overflow(wrap)
+priv fn fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+@overflow(wrap)
+priv fn group_kfold_hash_inner(groups: [i64], n_splits: u64) -> u64 fails { blearn.core.Error } {
+    let a = blearn.split.GroupKFold { n_splits }.assign(groups)?
+    let h: u64 = 0xcbf29ce484222325u64
+    h = fnv_u64(h, a.n_splits)
+    for f in a.fold_of {
+        h = fnv_u64(h, f.to_u64())
+    }
+    h
+}
+
+priv fn blas_ddot_inner(x: [f64], y: [f64]) -> f64 fails { blas.Error } {
+    provide { blas.Ref } {
+        blas.Blas.ddot(x.len(), x, 1u64, y, 1u64)?
+    }
+}
+
+@export("bp_r2_score")
+pub fn bp_r2_score(y_true: [f64], y_pred: [f64]) -> f64 {
+    blearn.metrics.r2_score(y_true, y_pred) ?? std.f64.NAN
+}
+
+@export("bp_pearsonr")
+pub fn bp_pearsonr(x: [f64], y: [f64]) -> f64 {
+    blearn.metrics.pearsonr(x, y) ?? std.f64.NAN
+}
+
+@export("bp_spearmanr")
+pub fn bp_spearmanr(x: [f64], y: [f64]) -> f64 {
+    blearn.metrics.spearmanr(x, y) ?? std.f64.NAN
+}
+
+@export("bp_roc_auc")
+pub fn bp_roc_auc(y_true: [i64], y_score: [f64]) -> f64 {
+    blearn.metrics.roc_auc_score(y_true, y_score) ?? std.f64.NAN
+}
+
+@export("bp_col_mean_var_sum")
+pub fn bp_col_mean_var_sum(data: [f64], rows: u32, cols: u32) -> f64 {
+    col_mean_var_sum_inner(data, rows.to_u64(), cols.to_u64()) ?? std.f64.NAN
+}
+
+@export("bp_csv_parse_sum")
+pub fn bp_csv_parse_sum(bytes: [u8]) -> f64 {
+    csv_parse_sum_inner(bytes) ?? std.f64.NAN
+}
+
+@export("bp_group_kfold_hash")
+pub fn bp_group_kfold_hash(groups: [i64], n_splits: u32) -> u64 {
+    group_kfold_hash_inner(groups, n_splits.to_u64()) ?? std.u64.MAX
+}
+
+@export("bp_blas_ddot")
+pub fn bp_blas_ddot(x: [f64], y: [f64]) -> f64 {
+    blas_ddot_inner(x, y) ?? std.f64.NAN
+}
+
+/// Micro-probe: `f64x4` dot product using `a * b + acc` (baseline wasm `simd128` `f64x2.mul` + `f64x2.add`).
+@export("bp_dot_simd_mul_add")
+pub fn bp_dot_simd_mul_add(x: [f64], y: [f64]) -> f64 {
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    let acc = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vx = std.simd.f64x4.load_slice(x, i)
+        let vy = std.simd.f64x4.load_slice(y, i)
+        acc = acc + vx * vy
+        i += 4u64
+    }
+    let s = acc.reduce_add()
+    while i < n {
+        s += x[i] * y[i]
+        i += 1u64
+    }
+    s
+}
+
+/// Micro-probe: `f64x4` dot product using `std.simd.f64x4.fma` (baseline wasm `simd128` lacks hardware fma).
+@export("bp_dot_simd_fma")
+pub fn bp_dot_simd_fma(x: [f64], y: [f64]) -> f64 {
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    let acc = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vx = std.simd.f64x4.load_slice(x, i)
+        let vy = std.simd.f64x4.load_slice(y, i)
+        acc = std.simd.f64x4.fma(vx, vy, acc)
+        i += 4u64
+    }
+    let s = acc.reduce_add()
+    while i < n {
+        s = std.f64.fma(x[i], y[i], s)
+        i += 1u64
+    }
+    s
+}
+
+/// Keep-alive anchor ensuring all `@export` kernels remain rooted in the `cdylib`.
+@export("bp_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x424C_524Eu32 {
+        let f2: [f64; 2] = [1.0, 2.0]
+        let i2: [i64; 2] = [-1i64, 1i64]
+        let csv_b: [u8; 8] = [97u8, 10u8, 49u8, 10u8, 50u8, 10u8, 51u8, 10u8]
+        let _ = bp_r2_score(f2, f2)
+        let _ = bp_pearsonr(f2, f2)
+        let _ = bp_spearmanr(f2, f2)
+        let _ = bp_roc_auc(i2, f2)
+        let _ = bp_col_mean_var_sum(f2, 1u32, 2u32)
+        let _ = bp_csv_parse_sum(csv_b)
+        let _ = bp_group_kfold_hash(i2, 2u32)
+        let _ = bp_blas_ddot(f2, f2)
+        let _ = bp_dot_simd_mul_add(f2, f2)
+        let _ = bp_dot_simd_fma(f2, f2)
+    }
+    0x424C_524Eu32
+}

@@ -1,0 +1,12 @@
+/// Freestanding `wasm32-unknown-unknown` feasibility probe calling real `blearn` kernels
+/// (core stats/CSV, metrics, split, and blas.Ref) with zero host imports and zero `unsafe`.
+Package {
+    name: "blearn_wasm_probe"
+    version: "0.1.0"
+    src: "src"
+    entry: "blearn.wasm_probe.root"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "blearn" }, Dep { name: "blas", source: .Blood }]
+    ffi: Ffi { symbols: ["bp_*"] }
+}
