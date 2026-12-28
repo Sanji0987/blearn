@@ -28,7 +28,7 @@ priv struct RegCase {
     pub sample_weight: Option<Vec<f64>>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct RegOut {
     pub r2: f64
     pub mse: f64
@@ -61,7 +61,7 @@ priv struct RocCase {
     pub max_fpr: Option<f64>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct RocOut {
     pub auc: f64
     pub partial_auc: Option<f64>
@@ -76,7 +76,7 @@ priv struct MultiRocCase {
     pub sample_weight: Option<Vec<f64>>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct MultiRocOut {
     pub ovr_macro: f64
     pub ovr_weighted: f64
@@ -91,7 +91,7 @@ priv struct CorrCase {
     pub y: Vec<f64>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct CorrOut {
     pub pearson: f64
     pub spearman: f64

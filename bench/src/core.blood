@@ -1,97 +1,168 @@
 namespace bench.core
 
-/// Head-to-head Gate 2 benchmark for `blearn.core` (100k rows × 40 cols).
+/// Shared-dataset benchmark suite for `blearn.core` (representative + adversarial workloads).
 pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std.sys.IoError } {
-    let rows: u64 = 100000u64
-    let cols: u64 = 40u64
-    let rng = std.rand.seeded(42u64)
+    let warmups: u64 = 3u64
+    let runs: u64 = 15u64
+    let baseline_rss = bench.io.read_vm_hwm_kb()
 
-    let data = Vec.with_capacity<f64>(rows * cols)
-    for _ in 0u64..(rows * cols) {
-        data.push(rng.normal())
-    }
-    let m = blearn.core.Matrix.new(rows, cols, move data)?
+    let t_setup0 = std.perf.now_ns()
+    let x_vec = bench.io.load_f64_bin("bench/tmp/data/X_100kx40.f64")?
+    let m = blearn.core.Matrix.new(100000u64, 40u64, move x_vec)?
+    let idx = bench.io.load_u64_bin("bench/tmp/data/take_idx_80k.u64")?
+    let v_norm = bench.io.load_f64_bin("bench/tmp/data/v_normal_100k.f64")?
+    let v_ties = bench.io.load_f64_bin("bench/tmp/data/v_ties_100k.f64")?
+    let v_sorted = bench.io.load_f64_bin("bench/tmp/data/v_sorted_100k.f64")?
+    let v_rev = bench.io.load_f64_bin("bench/tmp/data/v_reversed_100k.f64")?
+    let csv_plain = std.sys.Fs.read("bench/tmp/data/csv_plain_100kx10.csv")?
+    let csv_quoted = std.sys.Fs.read("bench/tmp/data/csv_quoted_crlf_100kx10.csv")?
+    let setup_ms = (std.perf.now_ns() - t_setup0).to_f64() / 1000000.0
+    let after_load_rss = bench.io.read_vm_hwm_kb()
 
-    let idx = Vec.with_capacity<u64>(80000u64)
-    for i in 0u64..80000u64 {
-        idx.push((i * 17u64) % rows)
-    }
-
-    let vec100k = Vec.with_capacity<f64>(rows)
-    for _ in 0u64..rows {
-        vec100k.push(rng.normal())
-    }
-
-    let csv_bytes = std.sys.Fs.read("bench/tmp/core_100k_10.csv")?
-
-    // Warmup + timed loops (5 runs each, report median in ms)
-    let runs: u64 = 5u64
+    let verify_scalars = Vec.new<bench.io.VerifyScalar>()
+    let verify_hashes = Vec.new<bench.io.VerifyHash>()
+    let workloads = Vec.new<bench.io.WorkloadResult>()
     let sink: f64 = 0.0
 
     // 1. col_means_and_vars (100k x 40)
-    let _ = blearn.core.col_means_and_vars(m.view(), 0u64)?
+    let (v_mu, v_vr) = blearn.core.col_means_and_vars(m.view(), 0u64)?
+    verify_scalars.push(bench.io.VerifyScalar { name: "cmv_mean_sum", value: bench.io.sum_weighted_f64(v_mu) })
+    verify_scalars.push(bench.io.VerifyScalar { name: "cmv_var_sum", value: bench.io.sum_weighted_f64(v_vr) })
     let t_cmv = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
         let (mu, vr) = blearn.core.col_means_and_vars(m.view(), 0u64)?
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
         sink += mu[0u64] + vr[0u64]
-        t_cmv.push(dt)
+        if r >= warmups { t_cmv.push(dt) }
     }
-    std.slice.sort_f64(mut t_cmv)
+    workloads.push(bench.io.WorkloadResult { name: "col_means_and_vars_100kx40", trials_ms: move t_cmv })
 
-    // 2. take_rows (80k from 100k x 40)
-    let _ = m.take_rows(idx)?
+    // 2. take_rows (80k from 100k x 40): allocating take_rows AND zero-alloc take_rows_into
+    let v_sub = m.take_rows(idx)?
+    verify_scalars.push(bench.io.VerifyScalar { name: "take_rows_check", value: bench.io.sum_weighted_f64(v_sub.data[0u64..4000u64]) })
     let t_take = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
         let sub = m.take_rows(idx)?
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
         sink += sub.data[0u64]
-        t_take.push(dt)
+        if r >= warmups { t_take.push(dt) }
     }
-    std.slice.sort_f64(mut t_take)
+    workloads.push(bench.io.WorkloadResult { name: "take_rows_80kx40", trials_ms: move t_take })
+
+    let reuse_dst = blearn.core.Matrix.zeros(80000u64, 40u64)?
+    let t_take_into = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        m.view().take_rows_into(idx, mut reuse_dst)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += reuse_dst.data[0u64]
+        if r >= warmups { t_take_into.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "take_rows_into_80kx40", trials_ms: move t_take_into })
 
     // 3. transpose (100k x 40)
-    let _ = m.transpose()?
+    let v_tr = m.transpose()?
+    verify_scalars.push(bench.io.VerifyScalar { name: "transpose_check", value: bench.io.sum_weighted_f64(v_tr.data[0u64..4000u64]) })
     let t_tr = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
         let mt = m.transpose()?
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
         sink += mt.data[0u64]
-        t_tr.push(dt)
+        if r >= warmups { t_tr.push(dt) }
     }
-    std.slice.sort_f64(mut t_tr)
+    workloads.push(bench.io.WorkloadResult { name: "transpose_100kx40", trials_ms: move t_tr })
 
-    // 4. rankdata_average (100k floats)
-    let _ = blearn.core.rankdata_average(vec100k)?
-    let t_rank = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    // 4. rankdata_average: normal, heavy ties, already sorted, reverse sorted
+    let v_rn = blearn.core.rankdata_average(v_norm)?
+    verify_scalars.push(bench.io.VerifyScalar { name: "rank_normal_check", value: bench.io.sum_weighted_f64(v_rn[0u64..2000u64]) })
+    let t_rn = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
-        let r = blearn.core.rankdata_average(vec100k)?
+        let out = blearn.core.rankdata_average(v_norm)?
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-        sink += r[0u64]
-        t_rank.push(dt)
+        sink += out[0u64]
+        if r >= warmups { t_rn.push(dt) }
     }
-    std.slice.sort_f64(mut t_rank)
+    workloads.push(bench.io.WorkloadResult { name: "rankdata_normal_100k", trials_ms: move t_rn })
 
-    // 5. parse_csv_bytes (100k x 10 floats)
-    let _ = blearn.core.parse_csv_bytes(csv_bytes, blearn.core.CsvOptions {})?
-    let t_csv = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    let v_rt = blearn.core.rankdata_average(v_ties)?
+    verify_scalars.push(bench.io.VerifyScalar { name: "rank_ties_check", value: bench.io.sum_weighted_f64(v_rt[0u64..2000u64]) })
+    let t_rt = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
-        let tbl = blearn.core.parse_csv_bytes(csv_bytes, blearn.core.CsvOptions {})?
+        let out = blearn.core.rankdata_average(v_ties)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += out[0u64]
+        if r >= warmups { t_rt.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "rankdata_heavy_ties_100k", trials_ms: move t_rt })
+
+    let v_rs = blearn.core.rankdata_average(v_sorted)?
+    verify_scalars.push(bench.io.VerifyScalar { name: "rank_sorted_check", value: bench.io.sum_weighted_f64(v_rs[0u64..2000u64]) })
+    let t_rs = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let out = blearn.core.rankdata_average(v_sorted)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += out[0u64]
+        if r >= warmups { t_rs.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "rankdata_sorted_100k", trials_ms: move t_rs })
+
+    let v_rr = blearn.core.rankdata_average(v_rev)?
+    verify_scalars.push(bench.io.VerifyScalar { name: "rank_reversed_check", value: bench.io.sum_weighted_f64(v_rr[0u64..2000u64]) })
+    let t_rr = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let out = blearn.core.rankdata_average(v_rev)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += out[0u64]
+        if r >= warmups { t_rr.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "rankdata_reversed_100k", trials_ms: move t_rr })
+
+    // 5. parse_csv_bytes: plain and adversarial quoted + CRLF
+    let v_cp = blearn.core.parse_csv_bytes(csv_plain, blearn.core.CsvOptions {})?
+    verify_scalars.push(bench.io.VerifyScalar { name: "csv_plain_check", value: bench.io.sum_weighted_f64(v_cp.data.data[0u64..2000u64]) })
+    let t_cp = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let tbl = blearn.core.parse_csv_bytes(csv_plain, blearn.core.CsvOptions {})?
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
         sink += tbl.data.data[0u64]
-        t_csv.push(dt)
+        if r >= warmups { t_cp.push(dt) }
     }
-    std.slice.sort_f64(mut t_csv)
+    workloads.push(bench.io.WorkloadResult { name: "parse_csv_plain_100kx10", trials_ms: move t_cp })
+
+    let v_cq = blearn.core.parse_csv_bytes(csv_quoted, blearn.core.CsvOptions {})?
+    verify_scalars.push(bench.io.VerifyScalar { name: "csv_quoted_check", value: bench.io.sum_weighted_f64(v_cq.data.data[0u64..2000u64]) })
+    let t_cq = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let tbl = blearn.core.parse_csv_bytes(csv_quoted, blearn.core.CsvOptions {})?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += tbl.data.data[0u64]
+        if r >= warmups { t_cq.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "parse_csv_quoted_crlf_100kx10", trials_ms: move t_cq })
 
     let _ = sink.black_box()
-    std.sys.Stdio.write_out("blood col_means_and_vars_100kx40_ms=${t_cmv[2u64]}\n")?
-    std.sys.Stdio.write_out("blood take_rows_80kx40_ms=${t_take[2u64]}\n")?
-    std.sys.Stdio.write_out("blood transpose_100kx40_ms=${t_tr[2u64]}\n")?
-    std.sys.Stdio.write_out("blood rankdata_100k_ms=${t_rank[2u64]}\n")?
-    std.sys.Stdio.write_out("blood parse_csv_100kx10_ms=${t_csv[2u64]}\n")?
+    let peak_rss = bench.io.read_vm_hwm_kb()
+
+    let report = bench.io.SuiteReport {
+        suite: "core",
+        warmups,
+        runs,
+        setup_ms,
+        baseline_rss_kb: baseline_rss,
+        after_load_rss_kb: after_load_rss,
+        peak_rss_kb: peak_rss,
+        verify_scalars: move verify_scalars,
+        verify_hashes: move verify_hashes,
+        workloads: move workloads,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
 }

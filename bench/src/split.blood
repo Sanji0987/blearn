@@ -1,27 +1,34 @@
 namespace bench.split
 
-/// Head-to-head Gate 2 benchmark for `blearn.split` on 100k rows.
-pub fn main() needs { std.sys.Stdio } fails { blearn.core.Error, std.sys.IoError } {
+/// Shared-dataset benchmark suite for `blearn.split` (assign, zero-alloc fill_fold, and full split).
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std.sys.IoError } {
+    let warmups: u64 = 3u64
+    let runs: u64 = 15u64
     let n: u64 = 100000u64
-    let rng = std.rand.seeded(42u64)
+    let baseline_rss = bench.io.read_vm_hwm_kb()
 
-    let y = Vec.with_capacity<i64>(n)
-    let groups500 = Vec.with_capacity<i64>(n)
-    let groups20 = Vec.with_capacity<i64>(n)
-    for _ in 0u64..n {
-        y.push(rng.below(4u64).to_i64())
-        groups500.push(rng.below(500u64).to_i64())
-        groups20.push(rng.below(20u64).to_i64())
-    }
+    let t_setup0 = std.perf.now_ns()
+    let y_strat = bench.io.load_i64_bin("bench/tmp/data/y_strat_100k.i64")?
+    let g_bal = bench.io.load_i64_bin("bench/tmp/data/g_bal_500_100k.i64")?
+    let g_zipf = bench.io.load_i64_bin("bench/tmp/data/g_zipf_500_100k.i64")?
+    let g_logo = bench.io.load_i64_bin("bench/tmp/data/g_logo_20_100k.i64")?
+    let setup_ms = (std.perf.now_ns() - t_setup0).to_f64() / 1000000.0
+    let after_load_rss = bench.io.read_vm_hwm_kb()
 
-    let runs: u64 = 7u64
+    let verify_scalars = Vec.new<bench.io.VerifyScalar>()
+    let verify_hashes = Vec.new<bench.io.VerifyHash>()
+    let workloads = Vec.new<bench.io.WorkloadResult>()
     let sink: u64 = 0u64
     let train_buf = Vec.with_capacity<u64>(n)
     let val_buf = Vec.with_capacity<u64>(n)
 
-    // 1. KFold(5) assign + zero-alloc fill_fold iteration
-    let t_kf = Vec.with_capacity<f64>(runs)
-    for r in 0u64..(runs + 1u64) {
+    // 1. KFold(5): fill_fold (reused buffers) vs full split (fresh allocations)
+    verify_hashes.push(bench.io.VerifyHash {
+        name: "kfold5_hash",
+        hash: bench.io.hash_fold_assignment(blearn.split.KFold { n_splits: 5u64 }.assign(n)?),
+    })
+    let t_kf_fill = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
         let a = blearn.split.KFold { n_splits: 5u64 }.assign(n)?
         for f in 0u64..a.n_splits {
@@ -29,68 +36,143 @@ pub fn main() needs { std.sys.Stdio } fails { blearn.core.Error, std.sys.IoError
             sink += train_buf.len() + val_buf.len()
         }
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-        if r > 0u64 { t_kf.push(dt) }
+        if r >= warmups { t_kf_fill.push(dt) }
     }
-    std.slice.sort_f64(mut t_kf)
+    workloads.push(bench.io.WorkloadResult { name: "kfold5_fill_100k", trials_ms: move t_kf_fill })
 
-    // 2. StratifiedKFold(5) assign + zero-alloc fill_fold iteration
-    let t_skf = Vec.with_capacity<f64>(runs)
-    for r in 0u64..(runs + 1u64) {
+    let t_kf_split = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
-        let a = blearn.split.StratifiedKFold { n_splits: 5u64 }.assign(y)?
-        for f in 0u64..a.n_splits {
-            a.fill_fold(f, mut train_buf, mut val_buf)?
-            sink += train_buf.len() + val_buf.len()
-        }
-        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-        if r > 0u64 { t_skf.push(dt) }
-    }
-    std.slice.sort_f64(mut t_skf)
-
-    // 3. GroupKFold(5) (500 groups) assign + fill_fold AND full split()
-    let t_gkf_iter = Vec.with_capacity<f64>(runs)
-    for r in 0u64..(runs + 1u64) {
-        let t0 = std.perf.now_ns()
-        let a = blearn.split.GroupKFold { n_splits: 5u64 }.assign(groups500)?
-        for f in 0u64..a.n_splits {
-            a.fill_fold(f, mut train_buf, mut val_buf)?
-            sink += train_buf.len() + val_buf.len()
-        }
-        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-        if r > 0u64 { t_gkf_iter.push(dt) }
-    }
-    std.slice.sort_f64(mut t_gkf_iter)
-
-    let t_gkf_mat = Vec.with_capacity<f64>(runs)
-    for r in 0u64..(runs + 1u64) {
-        let t0 = std.perf.now_ns()
-        let folds = blearn.split.GroupKFold { n_splits: 5u64 }.split(groups500)?
+        let folds = blearn.split.KFold { n_splits: 5u64 }.split(n)?
         for f in 0u64..folds.len() {
             sink += folds[f].train.len() + folds[f].val.len()
         }
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-        if r > 0u64 { t_gkf_mat.push(dt) }
+        if r >= warmups { t_kf_split.push(dt) }
     }
-    std.slice.sort_f64(mut t_gkf_mat)
+    workloads.push(bench.io.WorkloadResult { name: "kfold5_split_100k", trials_ms: move t_kf_split })
 
-    // 4. LeaveOneGroupOut (20 groups) assign + fill_fold
-    let t_logo = Vec.with_capacity<f64>(runs)
-    for r in 0u64..(runs + 1u64) {
+    // 2. StratifiedKFold(5): fill_fold vs full split
+    verify_hashes.push(bench.io.VerifyHash {
+        name: "stratified5_hash",
+        hash: bench.io.hash_fold_assignment(blearn.split.StratifiedKFold { n_splits: 5u64 }.assign(y_strat)?),
+    })
+    let t_skf_fill = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
-        let a = blearn.split.LeaveOneGroupOut {}.assign(groups20)?
+        let a = blearn.split.StratifiedKFold { n_splits: 5u64 }.assign(y_strat)?
         for f in 0u64..a.n_splits {
             a.fill_fold(f, mut train_buf, mut val_buf)?
             sink += train_buf.len() + val_buf.len()
         }
         let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-        if r > 0u64 { t_logo.push(dt) }
+        if r >= warmups { t_skf_fill.push(dt) }
     }
-    std.slice.sort_f64(mut t_logo)
+    workloads.push(bench.io.WorkloadResult { name: "stratified5_fill_100k", trials_ms: move t_skf_fill })
+
+    let t_skf_split = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let folds = blearn.split.StratifiedKFold { n_splits: 5u64 }.split(y_strat)?
+        for f in 0u64..folds.len() {
+            sink += folds[f].train.len() + folds[f].val.len()
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_skf_split.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "stratified5_split_100k", trials_ms: move t_skf_split })
+
+    // 3. GroupKFold(5) balanced 500 groups: fill_fold vs full split
+    verify_hashes.push(bench.io.VerifyHash {
+        name: "group5_bal_hash",
+        hash: bench.io.hash_fold_assignment(blearn.split.GroupKFold { n_splits: 5u64 }.assign(g_bal)?),
+    })
+    let t_gb_fill = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let a = blearn.split.GroupKFold { n_splits: 5u64 }.assign(g_bal)?
+        for f in 0u64..a.n_splits {
+            a.fill_fold(f, mut train_buf, mut val_buf)?
+            sink += train_buf.len() + val_buf.len()
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_gb_fill.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "group5_bal_fill_100k", trials_ms: move t_gb_fill })
+
+    let t_gb_split = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let folds = blearn.split.GroupKFold { n_splits: 5u64 }.split(g_bal)?
+        for f in 0u64..folds.len() {
+            sink += folds[f].train.len() + folds[f].val.len()
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_gb_split.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "group5_bal_split_100k", trials_ms: move t_gb_split })
+
+    // 4. GroupKFold(5) adversarial Zipfian skewed groups: fill_fold vs full split
+    verify_hashes.push(bench.io.VerifyHash {
+        name: "group5_zipf_hash",
+        hash: bench.io.hash_fold_assignment(blearn.split.GroupKFold { n_splits: 5u64 }.assign(g_zipf)?),
+    })
+    let t_gz_split = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let folds = blearn.split.GroupKFold { n_splits: 5u64 }.split(g_zipf)?
+        for f in 0u64..folds.len() {
+            sink += folds[f].train.len() + folds[f].val.len()
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_gz_split.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "group5_zipf_split_100k", trials_ms: move t_gz_split })
+
+    // 5. LeaveOneGroupOut (20 groups): fill_fold vs full split
+    verify_hashes.push(bench.io.VerifyHash {
+        name: "logo20_hash",
+        hash: bench.io.hash_fold_assignment(blearn.split.LeaveOneGroupOut {}.assign(g_logo)?),
+    })
+    let t_logo_fill = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let a = blearn.split.LeaveOneGroupOut {}.assign(g_logo)?
+        for f in 0u64..a.n_splits {
+            a.fill_fold(f, mut train_buf, mut val_buf)?
+            sink += train_buf.len() + val_buf.len()
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_logo_fill.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "logo20_fill_100k", trials_ms: move t_logo_fill })
+
+    let t_logo_split = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        let folds = blearn.split.LeaveOneGroupOut {}.split(g_logo)?
+        for f in 0u64..folds.len() {
+            sink += folds[f].train.len() + folds[f].val.len()
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_logo_split.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "logo20_split_100k", trials_ms: move t_logo_split })
 
     let _ = sink.black_box()
-    std.sys.Stdio.write_out("blood kfold5_100k_ms=${t_kf[3u64]}\n")?
-    std.sys.Stdio.write_out("blood stratified5_100k_ms=${t_skf[3u64]}\n")?
-    std.sys.Stdio.write_out("blood group5_iter_100k_ms=${t_gkf_iter[3u64]}\n")?
-    std.sys.Stdio.write_out("blood group5_split_100k_ms=${t_gkf_mat[3u64]}\n")?
-    std.sys.Stdio.write_out("blood logo20_100k_ms=${t_logo[3u64]}\n")?
+    let peak_rss = bench.io.read_vm_hwm_kb()
+
+    let report = bench.io.SuiteReport {
+        suite: "split",
+        warmups,
+        runs,
+        setup_ms,
+        baseline_rss_kb: baseline_rss,
+        after_load_rss_kb: after_load_rss,
+        peak_rss_kb: peak_rss,
+        verify_scalars: move verify_scalars,
+        verify_hashes: move verify_hashes,
+        workloads: move workloads,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
 }

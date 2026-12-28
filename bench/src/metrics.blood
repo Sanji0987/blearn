@@ -1,55 +1,159 @@
 namespace bench.metrics
 
-/// Head-to-head Gate 2 benchmark for `blearn.metrics` on 100k-element inputs.
-pub fn main() needs { std.sys.Stdio } fails { blearn.core.Error, std.sys.IoError } {
-    let n: u64 = 100000u64
-    let rng = std.rand.seeded(42u64)
+/// Shared-dataset benchmark suite for `blearn.metrics` (representative + adversarial workloads).
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std.sys.IoError } {
+    let warmups: u64 = 3u64
+    let runs: u64 = 15u64
+    let baseline_rss = bench.io.read_vm_hwm_kb()
 
-    let y_true = Vec.with_capacity<f64>(n)
-    let y_pred = Vec.with_capacity<f64>(n)
-    let y_bin = Vec.with_capacity<i64>(n)
-    let y_score = Vec.with_capacity<f64>(n)
-    for _ in 0u64..n {
-        let yt = rng.normal()
-        y_true.push(yt)
-        y_pred.push(yt + 0.25 * rng.normal())
-        let lbl = rng.below(2u64).to_i64()
-        y_bin.push(lbl)
-        y_score.push(lbl.to_f64() * 0.7 + rng.normal())
-    }
+    let t_setup0 = std.perf.now_ns()
+    let y_reg_t = bench.io.load_f64_bin("bench/tmp/data/y_reg_true_100k.f64")?
+    let y_reg_p = bench.io.load_f64_bin("bench/tmp/data/y_reg_pred_100k.f64")?
+    let y_bin = bench.io.load_i64_bin("bench/tmp/data/y_bin_100k.i64")?
+    let s_bin = bench.io.load_f64_bin("bench/tmp/data/s_bin_100k.f64")?
+    let y_imb = bench.io.load_i64_bin("bench/tmp/data/y_imb_100k.i64")?
+    let s_ties = bench.io.load_f64_bin("bench/tmp/data/s_ties_100k.f64")?
+    let sw = bench.io.load_f64_bin("bench/tmp/data/sw_100k.f64")?
+    let y_mc = bench.io.load_i64_bin("bench/tmp/data/y_mc_20k.i64")?
+    let s_mc_vec = bench.io.load_f64_bin("bench/tmp/data/s_mc_20kx5.f64")?
+    let s_mc = blearn.core.Matrix.new(20000u64, 5u64, move s_mc_vec)?
+    let x_corr = bench.io.load_f64_bin("bench/tmp/data/x_corr_100k.f64")?
+    let y_corr = bench.io.load_f64_bin("bench/tmp/data/y_corr_100k.f64")?
+    let x_ties = bench.io.load_f64_bin("bench/tmp/data/x_ties_100k.f64")?
+    let y_ties = bench.io.load_f64_bin("bench/tmp/data/y_ties_100k.f64")?
+    let x_1e100 = bench.io.load_f64_bin("bench/tmp/data/x_1e100_100k.f64")?
+    let y_1e100 = bench.io.load_f64_bin("bench/tmp/data/y_1e100_100k.f64")?
+    let setup_ms = (std.perf.now_ns() - t_setup0).to_f64() / 1000000.0
+    let after_load_rss = bench.io.read_vm_hwm_kb()
 
-    let runs: u64 = 7u64
+    let verify_scalars = Vec.new<bench.io.VerifyScalar>()
+    let verify_hashes = Vec.new<bench.io.VerifyHash>()
+    let workloads = Vec.new<bench.io.WorkloadResult>()
     let sink: f64 = 0.0
 
-    let _ = blearn.metrics.r2_score(y_true, y_pred)?
+    // 1. r2_score unweighted & weighted
+    verify_scalars.push(bench.io.VerifyScalar { name: "r2_normal", value: blearn.metrics.r2_score(y_reg_t, y_reg_p)? })
     let t_r2 = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
-        sink += blearn.metrics.r2_score(y_true, y_pred)?
-        t_r2.push((std.perf.now_ns() - t0).to_f64() / 1000000.0)
+        sink += blearn.metrics.r2_score(y_reg_t, y_reg_p)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_r2.push(dt) }
     }
-    std.slice.sort_f64(mut t_r2)
+    workloads.push(bench.io.WorkloadResult { name: "r2_score_100k", trials_ms: move t_r2 })
 
-    let _ = blearn.metrics.roc_auc_score(y_bin, y_score)?
-    let t_auc = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    verify_scalars.push(bench.io.VerifyScalar {
+        name: "r2_weighted",
+        value: blearn.metrics.r2_score_weighted(y_reg_t, y_reg_p, sw, blearn.metrics.R2Options {})?,
+    })
+    let t_r2w = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
-        sink += blearn.metrics.roc_auc_score(y_bin, y_score)?
-        t_auc.push((std.perf.now_ns() - t0).to_f64() / 1000000.0)
+        sink += blearn.metrics.r2_score_weighted(y_reg_t, y_reg_p, sw, blearn.metrics.R2Options {})?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_r2w.push(dt) }
     }
-    std.slice.sort_f64(mut t_auc)
+    workloads.push(bench.io.WorkloadResult { name: "r2_score_weighted_100k", trials_ms: move t_r2w })
 
-    let _ = blearn.metrics.spearmanr(y_true, y_pred)?
+    // 2. roc_auc_score: normal, heavy-ties imbalanced, weighted, multiclass ovr
+    verify_scalars.push(bench.io.VerifyScalar { name: "roc_normal", value: blearn.metrics.roc_auc_score(y_bin, s_bin)? })
+    let t_roc = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.roc_auc_score(y_bin, s_bin)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_roc.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "roc_auc_normal_100k", trials_ms: move t_roc })
+
+    verify_scalars.push(bench.io.VerifyScalar { name: "roc_heavy_ties", value: blearn.metrics.roc_auc_score(y_imb, s_ties)? })
+    let t_roct = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.roc_auc_score(y_imb, s_ties)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_roct.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "roc_auc_heavy_ties_100k", trials_ms: move t_roct })
+
+    verify_scalars.push(bench.io.VerifyScalar { name: "roc_weighted", value: blearn.metrics.roc_auc_score_weighted(y_bin, s_bin, sw)? })
+    let t_rocw = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.roc_auc_score_weighted(y_bin, s_bin, sw)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_rocw.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "roc_auc_weighted_100k", trials_ms: move t_rocw })
+
+    verify_scalars.push(bench.io.VerifyScalar {
+        name: "roc_mc_ovr",
+        value: blearn.metrics.roc_auc_score_multiclass(y_mc, s_mc.view(), .Ovr, .Macro, .None)?,
+    })
+    let t_rocmc = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.roc_auc_score_multiclass(y_mc, s_mc.view(), .Ovr, .Macro, .None)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_rocmc.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "roc_auc_multiclass_ovr_20kx5", trials_ms: move t_rocmc })
+
+    // 3. pearsonr (normal & extreme 1e100 scaled path) and spearmanr (normal & heavy ties)
+    verify_scalars.push(bench.io.VerifyScalar { name: "pearson_normal", value: blearn.metrics.pearsonr(x_corr, y_corr)? })
+    let t_pe = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.pearsonr(x_corr, y_corr)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_pe.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "pearsonr_normal_100k", trials_ms: move t_pe })
+
+    verify_scalars.push(bench.io.VerifyScalar { name: "pearson_1e100", value: blearn.metrics.pearsonr(x_1e100, y_1e100)? })
+    let t_pe100 = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.pearsonr(x_1e100, y_1e100)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_pe100.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "pearsonr_extreme_1e100_100k", trials_ms: move t_pe100 })
+
+    verify_scalars.push(bench.io.VerifyScalar { name: "spearman_normal", value: blearn.metrics.spearmanr(x_corr, y_corr)? })
     let t_sp = Vec.with_capacity<f64>(runs)
-    for _ in 0u64..runs {
+    for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
-        sink += blearn.metrics.spearmanr(y_true, y_pred)?
-        t_sp.push((std.perf.now_ns() - t0).to_f64() / 1000000.0)
+        sink += blearn.metrics.spearmanr(x_corr, y_corr)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_sp.push(dt) }
     }
-    std.slice.sort_f64(mut t_sp)
+    workloads.push(bench.io.WorkloadResult { name: "spearmanr_normal_100k", trials_ms: move t_sp })
+
+    verify_scalars.push(bench.io.VerifyScalar { name: "spearman_ties", value: blearn.metrics.spearmanr(x_ties, y_ties)? })
+    let t_spt = Vec.with_capacity<f64>(runs)
+    for r in 0u64..(warmups + runs) {
+        let t0 = std.perf.now_ns()
+        sink += blearn.metrics.spearmanr(x_ties, y_ties)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        if r >= warmups { t_spt.push(dt) }
+    }
+    workloads.push(bench.io.WorkloadResult { name: "spearmanr_heavy_ties_100k", trials_ms: move t_spt })
 
     let _ = sink.black_box()
-    std.sys.Stdio.write_out("blood r2_score_100k_ms=${t_r2[3u64]}\n")?
-    std.sys.Stdio.write_out("blood roc_auc_100k_ms=${t_auc[3u64]}\n")?
-    std.sys.Stdio.write_out("blood spearmanr_100k_ms=${t_sp[3u64]}\n")?
+    let peak_rss = bench.io.read_vm_hwm_kb()
+
+    let report = bench.io.SuiteReport {
+        suite: "metrics",
+        warmups,
+        runs,
+        setup_ms,
+        baseline_rss_kb: baseline_rss,
+        after_load_rss_kb: after_load_rss,
+        peak_rss_kb: peak_rss,
+        verify_scalars: move verify_scalars,
+        verify_hashes: move verify_hashes,
+        workloads: move workloads,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
 }
