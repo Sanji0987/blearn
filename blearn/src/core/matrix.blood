@@ -1,0 +1,299 @@
+namespace blearn.core
+
+/// Owned contiguous row-major `f64` matrix (`data[row * cols + col]`).
+///
+/// Row-major storage plugs directly into `blas.Blas` (`dgemv`/`dgemm`) and keeps
+/// per-sample `predict()` scans sequential in memory.
+pub struct Matrix {
+    pub data: Vec<f64>
+    pub rows: u64
+    pub cols: u64
+}
+
+/// Zero-copy borrowed row-major view over a `f64` slice with leading dimension `ld >= cols`.
+@derive(Copy)
+pub struct MatView {
+    pub data: [f64]
+    pub rows: u64
+    pub cols: u64
+    pub ld: u64
+}
+
+/// Overflow-safe element count `rows * cols`.
+pub fn checked_size(rows: u64, cols: u64) -> u64 fails { Error } {
+    try {
+        std.u64.checked_mul(rows, cols)?
+    } catch {
+        std.Overflow => fail .DimensionOverflow
+    }
+}
+
+/// Overflow-safe required buffer span for a row-major view with leading dimension `ld`.
+pub fn checked_strided_len(rows: u64, cols: u64, ld: u64) -> u64 fails { Error } {
+    if ld < cols {
+        fail .Shape { expected: cols, actual: ld }
+    }
+    if rows == 0u64 || cols == 0u64 {
+        return 0u64
+    }
+    let last_row_off = try {
+        std.u64.checked_mul(rows - 1u64, ld)?
+    } catch {
+        std.Overflow => fail .DimensionOverflow
+    }
+    try {
+        std.u64.checked_add(last_row_off, cols)?
+    } catch {
+        std.Overflow => fail .DimensionOverflow
+    }
+}
+
+/// Construct a dense row-major `Matrix` from an owned `Vec<f64>`, verifying `data.len() == rows * cols`.
+pub fn Matrix.new(rows: u64, cols: u64, move data: Vec<f64>) -> Matrix fails { Error } {
+    let expected = checked_size(rows, cols)?
+    if data.len() != expected {
+        fail .Shape { expected, actual: data.len() }
+    }
+    Matrix { data: move data, rows, cols }
+}
+
+/// Construct a dense row-major `Matrix` by copying a borrowed `[f64]` slice.
+pub fn Matrix.from_slice(rows: u64, cols: u64, data: [f64]) -> Matrix fails { Error } {
+    let expected = checked_size(rows, cols)?
+    if data.len() != expected {
+        fail .Shape { expected, actual: data.len() }
+    }
+    Matrix { data: data.to_vec(), rows, cols }
+}
+
+/// Allocate a `rows × cols` matrix filled with `value`.
+pub fn Matrix.filled(rows: u64, cols: u64, value: f64) -> Matrix fails { Error } {
+    let n = checked_size(rows, cols)?
+    Matrix { data: Vec.filled<f64>(n, value), rows, cols }
+}
+
+/// Allocate a `rows × cols` zero-initialized matrix.
+pub fn Matrix.zeros(rows: u64, cols: u64) -> Matrix fails { Error } {
+    Matrix.filled(rows, cols, 0.0)?
+}
+
+pub fn Matrix.len(m: Matrix) -> u64 {
+    m.data.len()
+}
+
+pub fn Matrix.is_empty(m: Matrix) -> bool {
+    m.rows == 0u64 || m.cols == 0u64
+}
+
+/// Borrow the entire matrix as a zero-copy `MatView`.
+pub fn Matrix.view(m: Matrix) -> MatView {
+    MatView { data: m.data, rows: m.rows, cols: m.cols, ld: m.cols }
+}
+
+/// Checked read of element `(row, col)`.
+pub fn Matrix.get(m: Matrix, row: u64, col: u64) -> f64 fails { Error } {
+    m.view().get(row, col)?
+}
+
+/// Checked write of element `(row, col)`.
+pub fn Matrix.set(mut m: Matrix, row: u64, col: u64, val: f64) fails { Error } {
+    if row >= m.rows {
+        fail .IndexOutOfBounds { index: row, len: m.rows }
+    }
+    if col >= m.cols {
+        fail .IndexOutOfBounds { index: col, len: m.cols }
+    }
+    m.data[row * m.cols + col] = val
+}
+
+/// Zero-copy borrow of row `r`.
+pub fn Matrix.row(m: Matrix, r: u64) -> [f64] fails { Error } {
+    if r >= m.rows {
+        fail .IndexOutOfBounds { index: r, len: m.rows }
+    }
+    let start = r * m.cols
+    m.data[start..start + m.cols]
+}
+
+/// Copy column `c` into a contiguous `Vec<f64>`.
+pub fn Matrix.col_to_vec(m: Matrix, c: u64) -> Vec<f64> fails { Error } {
+    m.view().col_to_vec(c)?
+}
+
+/// Transpose `m` into a new `cols × rows` matrix.
+pub fn Matrix.transpose(m: Matrix) -> Matrix fails { Error } {
+    m.view().transpose()?
+}
+
+/// Gather a subset of rows given by `indices` into a new contiguous `Matrix`.
+pub fn Matrix.take_rows(m: Matrix, indices: [u64]) -> Matrix fails { Error } {
+    m.view().take_rows(indices)?
+}
+
+/// Construct a packed zero-copy `MatView` over `data` (`ld = cols`).
+pub fn MatView.from_slice(rows: u64, cols: u64, data: [f64]) -> MatView fails { Error } {
+    let expected = checked_size(rows, cols)?
+    if data.len() != expected {
+        fail .Shape { expected, actual: data.len() }
+    }
+    MatView { data, rows, cols, ld: cols }
+}
+
+/// Construct a strided zero-copy `MatView` over `data` (`ld >= cols`).
+pub fn MatView.with_ld(rows: u64, cols: u64, ld: u64, data: [f64]) -> MatView fails { Error } {
+    let required = checked_strided_len(rows, cols, ld)?
+    if data.len() < required {
+        fail .Shape { expected: required, actual: data.len() }
+    }
+    MatView { data, rows, cols, ld }
+}
+
+pub fn MatView.is_empty(v: MatView) -> bool {
+    v.rows == 0u64 || v.cols == 0u64
+}
+
+/// Checked read of element `(row, col)`.
+pub fn MatView.get(v: MatView, row: u64, col: u64) -> f64 fails { Error } {
+    if row >= v.rows {
+        fail .IndexOutOfBounds { index: row, len: v.rows }
+    }
+    if col >= v.cols {
+        fail .IndexOutOfBounds { index: col, len: v.cols }
+    }
+    v.data[row * v.ld + col]
+}
+
+/// Zero-copy borrow of row `r`.
+pub fn MatView.row(v: MatView, r: u64) -> [f64] fails { Error } {
+    if r >= v.rows {
+        fail .IndexOutOfBounds { index: r, len: v.rows }
+    }
+    let start = r * v.ld
+    v.data[start..start + v.cols]
+}
+
+/// Copy column `c` into a contiguous `Vec<f64>`.
+pub fn MatView.col_to_vec(v: MatView, c: u64) -> Vec<f64> fails { Error } {
+    if c >= v.cols {
+        fail .IndexOutOfBounds { index: c, len: v.cols }
+    }
+    let out = Vec.with_capacity<f64>(v.rows)
+    for r in 0u64..v.rows {
+        out.push(v.data[r * v.ld + c])
+    }
+    out
+}
+
+/// Cache-blocked transpose of `v` (`rows × cols` -> `cols × rows`).
+pub fn MatView.transpose(v: MatView) -> Matrix fails { Error } {
+    let n = checked_size(v.rows, v.cols)?
+    let out = Vec.filled<f64>(n, 0.0)
+    let tile: u64 = 32u64
+    let r0: u64 = 0u64
+    while r0 < v.rows {
+        let r_end = if r0 + tile < v.rows { r0 + tile } else { v.rows }
+        let c0: u64 = 0u64
+        while c0 < v.cols {
+            let c_end = if c0 + tile < v.cols { c0 + tile } else { v.cols }
+            for r in r0..r_end {
+                let src_row = r * v.ld
+                for c in c0..c_end {
+                    out[c * v.rows + r] = v.data[src_row + c]
+                }
+            }
+            c0 += tile
+        }
+        r0 += tile
+    }
+    Matrix { data: move out, rows: v.cols, cols: v.rows }
+}
+
+/// Gather rows specified by `indices` into a newly allocated packed `Matrix`.
+///
+/// Validates every index before allocating so invalid input fails cleanly with zero wasted work.
+pub fn MatView.take_rows(v: MatView, indices: [u64]) -> Matrix fails { Error } {
+    for idx in indices {
+        if idx >= v.rows {
+            fail .IndexOutOfBounds { index: idx, len: v.rows }
+        }
+    }
+    let out_rows = indices.len()
+    let total = checked_size(out_rows, v.cols)?
+    let out = Vec.filled<f64>(total, 0.0)
+    if v.cols > 0u64 {
+        for out_r in 0u64..out_rows {
+            let src_off = indices[out_r] * v.ld
+            let dst_off = out_r * v.cols
+            let _ = std.slice.copy_from(
+                mut out.slice_mut(dst_off, dst_off + v.cols),
+                v.data[src_off..src_off + v.cols],
+            )
+        }
+    }
+    Matrix { data: move out, rows: out_rows, cols: v.cols }
+}
+
+/// Gather elements from a 1D slice `xs` by `indices`, validating all bounds first.
+pub fn take_slice(xs: [f64], indices: [u64]) -> Vec<f64> fails { Error } {
+    for idx in indices {
+        if idx >= xs.len() {
+            fail .IndexOutOfBounds { index: idx, len: xs.len() }
+        }
+    }
+    let out = Vec.with_capacity<f64>(indices.len())
+    for idx in indices {
+        out.push(xs[idx])
+    }
+    out
+}
+
+/// Verify that every element in `xs` is finite (not `NaN` or `±Inf`).
+pub fn check_finite_slice(xs: [f64]) fails { Error } {
+    for i in 0u64..xs.len() {
+        if !xs[i].is_finite() {
+            fail .NonFinite { index: i }
+        }
+    }
+}
+
+/// Verify that `x` is non-empty and its buffer covers `(rows, cols, ld)`.
+pub fn check_matrix_shape(x: MatView) fails { Error } {
+    if x.rows == 0u64 || x.cols == 0u64 {
+        fail .Empty
+    }
+    let required = checked_strided_len(x.rows, x.cols, x.ld)?
+    if x.data.len() < required {
+        fail .Shape { expected: required, actual: x.data.len() }
+    }
+}
+
+/// Verify that every element inside `x` is finite, reporting the row-major flat index on failure.
+pub fn check_finite_matrix(x: MatView) fails { Error } {
+    check_matrix_shape(x)?
+    if x.ld == x.cols {
+        check_finite_slice(x.data[0u64..(x.rows * x.cols)])?
+    } else {
+        for r in 0u64..x.rows {
+            let row_off = r * x.ld
+            for c in 0u64..x.cols {
+                if !x.data[row_off + c].is_finite() {
+                    fail .NonFinite { index: r * x.cols + c }
+                }
+            }
+        }
+    }
+}
+
+/// Verify that `x` is non-empty, well-formed, and contains only finite values.
+pub fn check_matrix(x: MatView) fails { Error } {
+    check_finite_matrix(x)?
+}
+
+/// Verify supervised inputs `(X, y)`: `X` valid & finite, `y.len() == X.rows`, and `y` finite.
+pub fn check_xy(x: MatView, y: [f64]) fails { Error } {
+    check_matrix(x)?
+    if y.len() != x.rows {
+        fail .Shape { expected: x.rows, actual: y.len() }
+    }
+    check_finite_slice(y)?
+}

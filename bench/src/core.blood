@@ -1,0 +1,97 @@
+namespace bench.core
+
+/// Head-to-head Gate 2 benchmark for `blearn.core` (100k rows × 40 cols).
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std.sys.IoError } {
+    let rows: u64 = 100000u64
+    let cols: u64 = 40u64
+    let rng = std.rand.seeded(42u64)
+
+    let data = Vec.with_capacity<f64>(rows * cols)
+    for _ in 0u64..(rows * cols) {
+        data.push(rng.normal())
+    }
+    let m = blearn.core.Matrix.new(rows, cols, move data)?
+
+    let idx = Vec.with_capacity<u64>(80000u64)
+    for i in 0u64..80000u64 {
+        idx.push((i * 17u64) % rows)
+    }
+
+    let vec100k = Vec.with_capacity<f64>(rows)
+    for _ in 0u64..rows {
+        vec100k.push(rng.normal())
+    }
+
+    let csv_bytes = std.sys.Fs.read("bench/tmp/core_100k_10.csv")?
+
+    // Warmup + timed loops (5 runs each, report median in ms)
+    let runs: u64 = 5u64
+    let sink: f64 = 0.0
+
+    // 1. col_means_and_vars (100k x 40)
+    let _ = blearn.core.col_means_and_vars(m.view(), 0u64)?
+    let t_cmv = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        let (mu, vr) = blearn.core.col_means_and_vars(m.view(), 0u64)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += mu[0u64] + vr[0u64]
+        t_cmv.push(dt)
+    }
+    std.slice.sort_f64(mut t_cmv)
+
+    // 2. take_rows (80k from 100k x 40)
+    let _ = m.take_rows(idx)?
+    let t_take = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        let sub = m.take_rows(idx)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += sub.data[0u64]
+        t_take.push(dt)
+    }
+    std.slice.sort_f64(mut t_take)
+
+    // 3. transpose (100k x 40)
+    let _ = m.transpose()?
+    let t_tr = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        let mt = m.transpose()?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += mt.data[0u64]
+        t_tr.push(dt)
+    }
+    std.slice.sort_f64(mut t_tr)
+
+    // 4. rankdata_average (100k floats)
+    let _ = blearn.core.rankdata_average(vec100k)?
+    let t_rank = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        let r = blearn.core.rankdata_average(vec100k)?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += r[0u64]
+        t_rank.push(dt)
+    }
+    std.slice.sort_f64(mut t_rank)
+
+    // 5. parse_csv_bytes (100k x 10 floats)
+    let _ = blearn.core.parse_csv_bytes(csv_bytes, blearn.core.CsvOptions {})?
+    let t_csv = Vec.with_capacity<f64>(runs)
+    for _ in 0u64..runs {
+        let t0 = std.perf.now_ns()
+        let tbl = blearn.core.parse_csv_bytes(csv_bytes, blearn.core.CsvOptions {})?
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        sink += tbl.data.data[0u64]
+        t_csv.push(dt)
+    }
+    std.slice.sort_f64(mut t_csv)
+
+    let _ = sink.black_box()
+    std.sys.Stdio.write_out("blood col_means_and_vars_100kx40_ms=${t_cmv[2u64]}\n")?
+    std.sys.Stdio.write_out("blood take_rows_80kx40_ms=${t_take[2u64]}\n")?
+    std.sys.Stdio.write_out("blood transpose_100kx40_ms=${t_tr[2u64]}\n")?
+    std.sys.Stdio.write_out("blood rankdata_100k_ms=${t_rank[2u64]}\n")?
+    std.sys.Stdio.write_out("blood parse_csv_100kx10_ms=${t_csv[2u64]}\n")?
+}

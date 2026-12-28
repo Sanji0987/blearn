@@ -1,0 +1,8 @@
+/// Head-to-head release benchmark binaries for `blearn` vs Python `scikit-learn`/NumPy/SciPy.
+Package {
+    name: "bench"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs, .Stdio, .Clock, .Scheduler]
+    deps: [Dep { name: "blearn", caps: [.Scheduler] }]
+}

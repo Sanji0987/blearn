@@ -23,9 +23,10 @@ blood lint
 
 ## Roadmap
 
-- [ ] **Phase 0:** Core `Matrix`/`MatView`, validation, stats/ranking helpers, pure-Blood `linalg` (Cholesky, QR, SVD), `_loss`, and L-BFGS foundations
-- [ ] **Phase 1:** CSV table loader (via `pkg/csv`), metrics (`r2_score`, `roc_auc_score`, `spearmanr`), and CV splitters (`KFold`, `StratifiedKFold`, `GroupKFold`, `LeaveOneGroupOut`)
+- [x] **Phase 0a:** Core `Matrix`/`MatView`, validation, stats/quantiles/ranking (`rankdata_average`, `argsort_f64`), and CSV loader (via `pkg/csv`)
+- [ ] **Phase 1:** Metrics (`r2_score`, `roc_auc_score`, `spearmanr`) and CV splitters (`KFold`, `StratifiedKFold`, `GroupKFold`, `LeaveOneGroupOut`)
 - [ ] **Phase 2:** Preprocessing (`StandardScaler`, `PolynomialFeatures`) and type-safe `Pipeline`
+- [ ] **Phase 0b:** Pure-Blood `linalg` (`service Lapack`: Cholesky, QR, SVD/`lstsq`), `_loss`, and L-BFGS foundations
 - [ ] **Phase 3:** Linear models (`LinearRegression`, `Ridge`, `LogisticRegression`)
 - [ ] **Phase 4a:** CART `DecisionTree`, `RandomForestClassifier`, and `permutation_importance`
 - [ ] **Phase 4b:** `HistGradientBoostingRegressor` + `std.simd` / `PoolTasks` optimization

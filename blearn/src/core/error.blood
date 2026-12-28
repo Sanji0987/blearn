@@ -1,0 +1,27 @@
+namespace blearn.core
+
+/// Typed errors returned by `blearn` operations.
+///
+/// Every public `blearn` API validates shapes, bounds, finiteness, and options up front
+/// and reports failures via `fails { Error }` instead of trapping on bad user inputs.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Input matrix, vector, or table has zero rows or zero columns.
+    Empty
+    /// Buffer length or axis size did not match the expected shape.
+    Shape { expected: u64, actual: u64 }
+    /// Computing an element count or stride overflowed `u64`.
+    DimensionOverflow
+    /// Encountered `NaN`, `+Inf`, or `-Inf` at flat element `index`.
+    NonFinite { index: u64 }
+    /// Row, column, or sample index was outside the valid range `0..len`.
+    IndexOutOfBounds { index: u64, len: u64 }
+    /// A hyperparameter or option value was invalid (e.g., `q` outside `[0, 1]` or `ddof >= n`).
+    BadOption
+    /// Matrix or linear system is singular or numerically rank-deficient.
+    Singular
+    /// Iterative solver reached its iteration budget without meeting tolerance.
+    NotConverged { iterations: u64 }
+    /// CSV syntax, UTF-8 header, ragged column count, or numeric parse error at 1-based `line`, 0-based `col`.
+    Csv { line: u64, col: u64 }
+}

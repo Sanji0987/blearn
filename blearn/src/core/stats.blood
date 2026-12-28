@@ -1,0 +1,327 @@
+namespace blearn.core
+
+@derive(Copy)
+priv struct ValIdx {
+    pub val: f64
+    pub idx: u64
+}
+
+/// Fast 4-way SIMD sum over a slice.
+priv fn sum_slice_simd(xs: [f64]) -> f64 {
+    let n = xs.len()
+    let acc = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        acc = acc + std.simd.f64x4.load_slice(xs, i)
+        i += 4u64
+    }
+    let total = acc.reduce_add()
+    while i < n {
+        total += xs[i]
+        i += 1u64
+    }
+    total
+}
+
+/// Scaled mean fallback for finite slices whose raw sum overflows `f64::MAX`.
+priv fn mean_scaled_safe(xs: [f64]) -> f64 {
+    let inv_n = 1.0 / xs.len().to_f64()
+    let total = 0.0
+    for x in xs {
+        total += x * inv_n
+    }
+    total
+}
+
+/// Accumulate `dst[c] += src[row_off + c]` across `cols` elements using `f64x4` SIMD.
+priv fn add_row_simd(mut dst: [f64], src: [f64], row_off: u64, cols: u64) {
+    let c4_end = (cols / 4u64) * 4u64
+    let c: u64 = 0u64
+    while c < c4_end {
+        let s = std.simd.f64x4.load_slice(dst, c) + std.simd.f64x4.load_slice(src, row_off + c)
+        s.store_slice(mut dst, c)
+        c += 4u64
+    }
+    while c < cols {
+        dst[c] += src[row_off + c]
+        c += 1u64
+    }
+}
+
+/// Accumulate Chan-Golub-LeVeque deviations and squared deviations for one row using `f64x4` FMA.
+priv fn accum_var_row_simd(
+    mut sum_sq: [f64],
+    mut sum_diff: [f64],
+    means: [f64],
+    src: [f64],
+    row_off: u64,
+    cols: u64,
+) {
+    let c4_end = (cols / 4u64) * 4u64
+    let c: u64 = 0u64
+    while c < c4_end {
+        let d = std.simd.f64x4.load_slice(src, row_off + c) - std.simd.f64x4.load_slice(means, c)
+        let nd = std.simd.f64x4.load_slice(sum_diff, c) + d
+        let nsq = std.simd.f64x4.fma(d, d, std.simd.f64x4.load_slice(sum_sq, c))
+        nd.store_slice(mut sum_diff, c)
+        nsq.store_slice(mut sum_sq, c)
+        c += 4u64
+    }
+    while c < cols {
+        let d = src[row_off + c] - means[c]
+        sum_diff[c] += d
+        sum_sq[c] = std.f64.fma(d, d, sum_sq[c])
+        c += 1u64
+    }
+}
+
+/// Arithmetic mean of a non-empty finite slice.
+pub fn mean(xs: [f64]) -> f64 fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    let mu = sum_slice_simd(xs) / xs.len().to_f64()
+    if !mu.is_finite() {
+        check_finite_slice(xs)?
+        return mean_scaled_safe(xs)
+    }
+    mu
+}
+
+/// Variance of a finite slice with delta degrees of freedom `ddof` (matches `np.var(x, ddof=ddof)`).
+///
+/// Uses the corrected two-pass Chan-Golub-LeVeque algorithm to prevent catastrophic cancellation
+/// on large-offset, low-variance inputs.
+pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    if ddof >= xs.len() {
+        fail .BadOption
+    }
+
+    let n = xs.len()
+    let n_f = n.to_f64()
+    let mu = mean(xs)?
+
+    let mu_v = std.simd.f64x4.splat(mu)
+    let sq_v = std.simd.f64x4.splat(0.0)
+    let diff_v = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let d = std.simd.f64x4.load_slice(xs, i) - mu_v
+        diff_v = diff_v + d
+        sq_v = std.simd.f64x4.fma(d, d, sq_v)
+        i += 4u64
+    }
+    let sum_sq = sq_v.reduce_add()
+    let sum_diff = diff_v.reduce_add()
+    while i < n {
+        let d = xs[i] - mu
+        sum_diff += d
+        sum_sq = std.f64.fma(d, d, sum_sq)
+        i += 1u64
+    }
+
+    let ss = sum_sq - (sum_diff * sum_diff) / n_f
+    if !ss.is_finite() {
+        check_finite_slice(xs)?
+    }
+    let clamped = if ss < 0.0 { 0.0 } else { ss }
+    clamped / (n - ddof).to_f64()
+}
+
+/// Standard deviation with delta degrees of freedom `ddof` (matches `np.std(x, ddof=ddof)`).
+pub fn std_dev(xs: [f64], ddof: u64) -> f64 fails { Error } {
+    variance(xs, ddof)?.sqrt()
+}
+
+/// Per-column arithmetic means in a single cache-friendly row-major SIMD pass.
+pub fn col_means(x: MatView) -> Vec<f64> fails { Error } {
+    check_matrix_shape(x)?
+    let cols = x.cols
+    let sums = Vec.filled<f64>(cols, 0.0)
+    for r in 0u64..x.rows {
+        add_row_simd(mut sums, x.data, r * x.ld, cols)
+    }
+
+    let inv_n = 1.0 / x.rows.to_f64()
+    let any_non_finite = false
+    for c in 0u64..cols {
+        sums[c] = sums[c] * inv_n
+        if !sums[c].is_finite() {
+            any_non_finite = true
+        }
+    }
+    if any_non_finite {
+        check_finite_matrix(x)?
+        for c in 0u64..cols {
+            if !sums[c].is_finite() {
+                let s = 0.0
+                for r in 0u64..x.rows {
+                    s += x.data[r * x.ld + c] * inv_n
+                }
+                sums[c] = s
+            }
+        }
+    }
+    sums
+}
+
+/// Per-column means and variances (with `ddof`) in two row-major SIMD passes.
+///
+/// Uses the corrected two-pass Chan-Golub-LeVeque formula without transposing `x`.
+pub fn col_means_and_vars(x: MatView, ddof: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    check_matrix_shape(x)?
+    if ddof >= x.rows {
+        fail .BadOption
+    }
+
+    let cols = x.cols
+    let n_f = x.rows.to_f64()
+    let denom = (x.rows - ddof).to_f64()
+    let means = col_means(x)?
+
+    let sum_sq = Vec.filled<f64>(cols, 0.0)
+    let sum_diff = Vec.filled<f64>(cols, 0.0)
+    for r in 0u64..x.rows {
+        accum_var_row_simd(mut sum_sq, mut sum_diff, means, x.data, r * x.ld, cols)
+    }
+
+    let any_non_finite = false
+    for c in 0u64..cols {
+        let sd = sum_diff[c]
+        let ss = sum_sq[c] - (sd * sd) / n_f
+        if !ss.is_finite() {
+            any_non_finite = true
+        }
+        let clamped = if ss < 0.0 { 0.0 } else { ss }
+        sum_sq[c] = clamped / denom
+    }
+    if any_non_finite {
+        check_finite_matrix(x)?
+    }
+    (move means, move sum_sq)
+}
+
+/// Detect whether a feature variance is indistinguishable from zero within floating-point error.
+///
+/// Mirrors `sklearn/preprocessing/_data.py::_is_constant_feature`.
+pub fn is_constant_feature(var: f64, mean_val: f64, n_samples: u64) -> bool {
+    let eps = std.f64.EPSILON
+    let n_f = n_samples.to_f64()
+    let term = n_f * mean_val * eps
+    let upper_bound = n_f * eps * var + term * term
+    var <= upper_bound
+}
+
+/// Linear interpolation quantile on an already-sorted non-empty slice.
+priv fn quantile_from_sorted(sorted: [f64], q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 1u64 {
+        return sorted[0u64]
+    }
+    let pos = q * (n - 1u64).to_f64()
+    let lo_f = pos.floor()
+    let lo = lo_f.to_u64()
+    let hi = pos.ceil().to_u64()
+    if lo == hi {
+        return sorted[lo]
+    }
+    let frac = pos - lo_f
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Compute quantile `q` in `[0.0, 1.0]` using linear interpolation (`np.quantile(..., method="linear")`).
+pub fn quantile(xs: [f64], q: f64) -> f64 fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    if !q.is_finite() || q < 0.0 || q > 1.0 {
+        fail .BadOption
+    }
+    check_finite_slice(xs)?
+
+    let sorted = xs.to_vec()
+    std.slice.sort_f64(mut sorted)
+    quantile_from_sorted(sorted, q)
+}
+
+/// Compute multiple quantiles `qs` in a single sort pass (`np.quantile(x, qs, method="linear")`).
+pub fn quantiles(xs: [f64], qs: [f64]) -> Vec<f64> fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    for q in qs {
+        if !q.is_finite() || q < 0.0 || q > 1.0 {
+            fail .BadOption
+        }
+    }
+    check_finite_slice(xs)?
+
+    let sorted = xs.to_vec()
+    std.slice.sort_f64(mut sorted)
+    let out = Vec.with_capacity<f64>(qs.len())
+    for q in qs {
+        out.push(quantile_from_sorted(sorted, q))
+    }
+    out
+}
+
+priv fn sort_val_idx(xs: [f64]) -> Vec<ValIdx> fails { Error } {
+    check_finite_slice(xs)?
+    let n = xs.len()
+    let pairs = Vec.with_capacity<ValIdx>(n)
+    for i in 0u64..n {
+        pairs.push(ValIdx { val: xs[i], idx: i })
+    }
+    pairs.sort_unstable_by { a, b =>
+        if a.val < b.val {
+            .Less
+        } else if a.val > b.val {
+            .Greater
+        } else if a.idx < b.idx {
+            .Less
+        } else if a.idx > b.idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    pairs
+}
+
+/// Return indices that sort `xs` in ascending order with stable tie-breaking (`np.argsort(..., kind="stable")`).
+pub fn argsort_f64(xs: [f64]) -> Vec<u64> fails { Error } {
+    let pairs = sort_val_idx(xs)?
+    let out = Vec.with_capacity<u64>(pairs.len())
+    for p in pairs {
+        out.push(p.idx)
+    }
+    out
+}
+
+/// Assign 1-based ranks with average tie-breaking (`scipy.stats.rankdata(x, method="average")`).
+pub fn rankdata_average(xs: [f64]) -> Vec<f64> fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    let pairs = sort_val_idx(xs)?
+    let n = pairs.len()
+    let ranks = Vec.filled<f64>(n, 0.0)
+    let start: u64 = 0u64
+    while start < n {
+        let v = pairs[start].val
+        let end = start + 1u64
+        while end < n && pairs[end].val == v {
+            end += 1u64
+        }
+        // 1-based positions are (start + 1)..=end; their average is ((start + 1) + end) / 2.
+        let avg_rank = ((start + 1u64).to_f64() + end.to_f64()) * 0.5
+        for k in start..end {
+            ranks[pairs[k].idx] = avg_rank
+        }
+        start = end
+    }
+    ranks
+}

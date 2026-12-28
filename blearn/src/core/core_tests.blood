@@ -1,0 +1,340 @@
+namespace blearn.core
+
+@derive(std.Json)
+priv struct MatrixFixture {
+    pub name: str
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f64>
+    pub transpose: Vec<f64>
+    pub col_means: Vec<f64>
+    pub col_vars_ddof0: Vec<f64>
+    pub col_vars_ddof1: Vec<f64>
+    pub is_constant: Vec<bool>
+    pub take_indices: Option<Vec<u64>>
+    pub taken_data: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+priv struct VectorFixture {
+    pub name: str
+    pub data: Vec<f64>
+    pub mean: f64
+    pub var_ddof0: f64
+    pub var_ddof1: Option<f64>
+    pub std_ddof0: f64
+    pub qs: Vec<f64>
+    pub quantiles: Vec<f64>
+    pub argsort_stable: Vec<u64>
+    pub rankdata_average: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct CsvFixture {
+    pub name: str
+    pub text: str
+    pub has_header: bool
+    pub delimiter: str
+    pub headers: Vec<str>
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct CoreFixtures {
+    pub matrix_cases: Vec<MatrixFixture>
+    pub vector_cases: Vec<VectorFixture>
+    pub csv_cases: Vec<CsvFixture>
+}
+
+priv fn approx_eq(got: f64, want: f64, atol: f64, rtol: f64) -> bool {
+    let diff = (got - want).abs()
+    let bound = atol + rtol * want.abs()
+    diff <= bound
+}
+
+priv fn assert_slice_close(got: [f64], want: [f64], atol: f64, rtol: f64) {
+    assert got.len() == want.len()
+    for i in 0u64..got.len() {
+        assert approx_eq(got[i], want[i], atol, rtol)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1A: Ground-truth fixture parity against Python NumPy / SciPy / sklearn
+// ---------------------------------------------------------------------------
+
+test "core matrix fixtures match NumPy and scikit-learn" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/core.json")?
+        let fx = std.json.decode_bytes<CoreFixtures>(raw)?
+
+        for mc in fx.matrix_cases {
+            let m = Matrix.from_slice(mc.rows, mc.cols, mc.data)?
+            check_matrix(m.view())?
+
+            let mt = m.transpose()?
+            assert mt.rows == mc.cols
+            assert mt.cols == mc.rows
+            assert_slice_close(mt.data, mc.transpose, 0.0, 0.0)
+
+            let means = col_means(m.view())?
+            assert_slice_close(means, mc.col_means, 1e-10, 1e-10)
+
+            let (m0, v0) = col_means_and_vars(m.view(), 0u64)?
+            assert_slice_close(m0, mc.col_means, 1e-10, 1e-10)
+            assert_slice_close(v0, mc.col_vars_ddof0, 1e-6, 1e-10)
+
+            for c in 0u64..mc.cols {
+                assert is_constant_feature(v0[c], m0[c], mc.rows) == mc.is_constant[c]
+            }
+
+            if mc.rows > 1u64 {
+                let (_, v1) = col_means_and_vars(m.view(), 1u64)?
+                assert_slice_close(v1, mc.col_vars_ddof1, 1e-6, 1e-10)
+            }
+
+            if mc.take_indices is .Some(idxs) && mc.taken_data is .Some(want_taken) {
+                let sub = m.take_rows(idxs)?
+                assert sub.rows == idxs.len()
+                assert sub.cols == mc.cols
+                assert_slice_close(sub.data, want_taken, 0.0, 0.0)
+            }
+        }
+    }
+}
+
+test "core vector fixtures match NumPy and SciPy" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/core.json")?
+        let fx = std.json.decode_bytes<CoreFixtures>(raw)?
+
+        for vc in fx.vector_cases {
+            let mu = mean(vc.data)?
+            assert approx_eq(mu, vc.mean, 1e-10, 1e-10)
+
+            let v0 = variance(vc.data, 0u64)?
+            assert approx_eq(v0, vc.var_ddof0, 1e-6, 1e-10)
+
+            let s0 = std_dev(vc.data, 0u64)?
+            assert approx_eq(s0, vc.std_ddof0, 1e-6, 1e-10)
+
+            if vc.var_ddof1 is .Some(want_v1) {
+                let v1 = variance(vc.data, 1u64)?
+                assert approx_eq(v1, want_v1, 1e-6, 1e-10)
+            }
+
+            let qs_out = quantiles(vc.data, vc.qs)?
+            assert_slice_close(qs_out, vc.quantiles, 1e-10, 1e-10)
+            for k in 0u64..vc.qs.len() {
+                let q1 = quantile(vc.data, vc.qs[k])?
+                assert approx_eq(q1, vc.quantiles[k], 1e-10, 1e-10)
+            }
+
+            let order = argsort_f64(vc.data)?
+            assert order == vc.argsort_stable
+
+            let ranks = rankdata_average(vc.data)?
+            assert_slice_close(ranks, vc.rankdata_average, 1e-12, 1e-12)
+        }
+    }
+}
+
+test "core CSV fixtures match expected headers and numeric matrices" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/core.json")?
+        let fx = std.json.decode_bytes<CoreFixtures>(raw)?
+
+        for cc in fx.csv_cases {
+            let delim_bytes: [u8] = cc.delimiter
+            let opts = CsvOptions {
+                has_header: cc.has_header,
+                delimiter: delim_bytes[0u64],
+                trim_whitespace: true,
+            }
+            let raw_csv: [u8] = cc.text
+            let tbl = parse_csv_bytes(raw_csv, opts)?
+            assert tbl.headers == cc.headers
+            assert tbl.data.rows == cc.rows
+            assert tbl.data.cols == cc.cols
+            assert_slice_close(tbl.data.data, cc.data, 1e-12, 1e-12)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1B: Error handling & edge cases (pure, runs on both VM and native)
+// ---------------------------------------------------------------------------
+
+test "core rejects invalid shapes, bounds, options, and non-finite inputs" {
+    let bad_shape = try Matrix.from_slice(2u64, 3u64, [1.0, 2.0, 3.0])
+    assert bad_shape is .Err(.Shape { expected: 6u64, actual: 3u64 })
+
+    let overflow = try Matrix.zeros(std.u64.MAX, 2u64)
+    assert overflow is .Err(.DimensionOverflow)
+
+    let nan_mat = Matrix.from_slice(2u64, 2u64, [1.0, std.f64.NAN, 3.0, 4.0])?
+    let nan_res = try check_matrix(nan_mat.view())
+    assert nan_res is .Err(.NonFinite { index: 1u64 })
+
+    let inf_res = try mean([1.0, 2.0, std.f64.INFINITY])
+    assert inf_res is .Err(.NonFinite { index: 2u64 })
+
+    let cm_nan = try col_means(nan_mat.view())
+    assert cm_nan is .Err(.NonFinite { index: 1u64 })
+
+    let cmv_nan = try col_means_and_vars(nan_mat.view(), 0u64)
+    assert cmv_nan is .Err(.NonFinite { index: 1u64 })
+
+    // Finite values whose raw sum overflows f64::MAX must still succeed via scaled mean.
+    let huge: [f64; 3] = [1e308, 1e308, 1e308]
+    let huge_mu = mean(huge)?
+    assert approx_eq(huge_mu, 1e308, 1e295, 1e-12)
+    let huge_mat = Matrix.from_slice(3u64, 1u64, huge)?
+    let huge_cm = col_means(huge_mat.view())?
+    assert approx_eq(huge_cm[0u64], 1e308, 1e295, 1e-12)
+
+    let bad_ddof = try variance([1.0], 1u64)
+    assert bad_ddof is .Err(.BadOption)
+
+    let bad_q = try quantile([1.0, 2.0], 1.5)
+    assert bad_q is .Err(.BadOption)
+
+    let empty_r = try rankdata_average([])
+    assert empty_r is .Err(.Empty)
+
+    let m = Matrix.from_slice(2u64, 2u64, [1.0, 2.0, 3.0, 4.0])?
+    let oob_take = try m.take_rows([0u64, 2u64])
+    assert oob_take is .Err(.IndexOutOfBounds { index: 2u64, len: 2u64 })
+
+    let ragged: [u8] = "a,b\n1.0,2.0\n3.0\n"
+    let ragged_res = try parse_csv_bytes(ragged, CsvOptions {})
+    assert ragged_res is .Err(.Csv { line: 3u64, col: 1u64 })
+
+    let bad_num: [u8] = "a,b\n1.0,oops\n"
+    let bad_num_res = try parse_csv_bytes(bad_num, CsvOptions {})
+    assert bad_num_res is .Err(.Csv { line: 2u64, col: 1u64 })
+}
+
+test "CsvTable.split_col separates features and target" {
+    let text: [u8] = "x1,x2,y\n1.0,2.0,10.0\n3.0,4.0,20.0\n"
+    let tbl = parse_csv_bytes(text, CsvOptions {})?
+    let (x, y) = tbl.split_col(2u64)?
+    assert x.rows == 2u64
+    assert x.cols == 2u64
+    assert_slice_close(x.data, [1.0, 2.0, 3.0, 4.0], 0.0, 0.0)
+    assert_slice_close(y, [10.0, 20.0], 0.0, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1C: Property-based tests via std.Tape (VM engine with shrinking)
+// ---------------------------------------------------------------------------
+
+test "transpose is an involution and matches indexed access" (seed: u64, mut t: std.Tape) {
+    let rows = t.uint_span(1u64, 18u64)
+    let cols = t.uint_span(1u64, 18u64)
+    let n = rows * cols
+    let data = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        let v = t.int_span(-1000i64, 1000i64).to_f64() * 0.25
+        data.push(v)
+    }
+    let m = Matrix.new(rows, cols, move data)?
+    let mt = m.transpose()?
+    let mtt = mt.transpose()?
+    assert mtt.rows == m.rows
+    assert mtt.cols == m.cols
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            assert mt.get(c, r)? == m.get(r, c)?
+            assert mtt.get(r, c)? == m.get(r, c)?
+        }
+    }
+}
+
+test "variance is non-negative and shift-invariant; quantiles are monotone; ranks sum to n(n+1)/2" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(2u64, 60u64)
+    let shift = t.int_span(-5000i64, 5000i64).to_f64()
+    let xs = Vec.with_capacity<f64>(n)
+    let shifted = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        let v = t.int_span(-50i64, 50i64).to_f64() * 0.5
+        xs.push(v)
+        shifted.push(v + shift)
+    }
+
+    let v0 = variance(xs, 0u64)?
+    let v0_s = variance(shifted, 0u64)?
+    assert v0 >= 0.0
+    assert approx_eq(v0, v0_s, 1e-8, 1e-8)
+
+    let qs = quantiles(xs, [0.0, 0.25, 0.5, 0.75, 1.0])?
+    for i in 0u64..4u64 {
+        assert qs[i] <= qs[i + 1u64]
+    }
+
+    let ranks = rankdata_average(xs)?
+    let rank_sum = 0.0
+    for r in ranks {
+        assert r >= 1.0 && r <= n.to_f64()
+        rank_sum += r
+    }
+    let expected_sum = (n * (n + 1u64)).to_f64() * 0.5
+    assert approx_eq(rank_sum, expected_sum, 1e-9, 1e-9)
+
+    let order = argsort_f64(xs)?
+    for i in 0u64..(n - 1u64) {
+        let a = order[i]
+        let b = order[i + 1u64]
+        assert xs[a] <= xs[b]
+        if xs[a] == xs[b] {
+            assert a < b
+        }
+    }
+}
+
+test "col_means_and_vars matches per-column scalar stats and take_rows preserves cells" (seed: u64, mut t: std.Tape) {
+    let rows = t.uint_span(2u64, 24u64)
+    let cols = t.uint_span(1u64, 15u64)
+    let data = Vec.with_capacity<f64>(rows * cols)
+    for _ in 0u64..(rows * cols) {
+        data.push(t.int_span(-200i64, 200i64).to_f64() * 0.25)
+    }
+    let m = Matrix.new(rows, cols, move data)?
+    let (cm, cv) = col_means_and_vars(m.view(), 1u64)?
+    let cm_only = col_means(m.view())?
+    for c in 0u64..cols {
+        let col = m.col_to_vec(c)?
+        assert approx_eq(cm[c], mean(col)?, 1e-11, 1e-11)
+        assert approx_eq(cm_only[c], cm[c], 1e-11, 1e-11)
+        assert approx_eq(cv[c], variance(col, 1u64)?, 1e-10, 1e-10)
+    }
+
+    let k = t.uint_span(1u64, 16u64)
+    let idxs = Vec.with_capacity<u64>(k)
+    for _ in 0u64..k {
+        idxs.push(t.pick(rows))
+    }
+    let sub = m.take_rows(idxs)?
+    assert sub.rows == k
+    assert sub.cols == cols
+    for r in 0u64..k {
+        let src_r = idxs[r]
+        for c in 0u64..cols {
+            assert sub.get(r, c)? == m.get(src_r, c)?
+        }
+    }
+}
+
+test "load_csv_file reads via std.sys.MemFs" {
+    provide { std.sys.MemFs } {
+        let csv_bytes: [u8] = "a,b\n1.5,-2.5\n3.0,4.25\n"
+        std.sys.Fs.write("sample.csv", csv_bytes.to_vec())?
+        let tbl = load_csv_file("sample.csv", CsvOptions {})?
+        assert tbl.headers == ["a", "b"]
+        assert tbl.data.rows == 2u64
+        assert tbl.data.cols == 2u64
+        assert_slice_close(tbl.data.data, [1.5, -2.5, 3.0, 4.25], 0.0, 0.0)
+    }
+}

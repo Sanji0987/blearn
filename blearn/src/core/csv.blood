@@ -1,0 +1,175 @@
+namespace blearn.core
+
+/// Options controlling numeric CSV/TSV parsing via Blood's first-party `csv` package.
+@derive(Copy, Eq, Show)
+pub struct CsvOptions {
+    pub has_header: bool = true
+    pub delimiter: u8 = ','
+    pub trim_whitespace: bool = true
+    pub strict_quotes: bool = true
+    pub skip_blank_lines: bool = true
+}
+
+/// Parsed numeric CSV table: optional column headers and dense `f64` matrix.
+pub struct CsvTable {
+    pub headers: Vec<str>
+    pub data: Matrix
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn trim_ascii_bytes(bs: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end = bs.len()
+    while start < end && is_ascii_ws(bs[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    bs[start..end]
+}
+
+priv fn map_csv_error(e: csv.Error) -> Error {
+    match e {
+        .UnclosedQuote { line, offset } => .Csv { line, col: offset }
+        .BareQuote { line, offset } => .Csv { line, col: offset }
+        .TrailingAfterQuote { line, offset } => .Csv { line, col: offset }
+        .FieldTooLarge { line, offset } => .Csv { line, col: offset }
+        .TooManyFields { line, offset } => .Csv { line, col: offset }
+    }
+}
+
+/// Parse a numeric CSV/TSV byte buffer into a `CsvTable` with zero per-cell string allocations.
+///
+/// Handles UTF-8 BOM, LF/CRLF, RFC 4180 quotes, optional headers, and custom delimiters.
+pub fn parse_csv_bytes(bytes: [u8], opts: CsvOptions) -> CsvTable fails { Error } {
+    if opts.delimiter == '\n' || opts.delimiter == '\r' || opts.delimiter == '"' {
+        fail .BadOption
+    }
+
+    let base = csv.Options.rfc4180()
+    let copts = csv.Options { delimiter: opts.delimiter, strict_quotes: opts.strict_quotes, ..base }
+    let start_at = csv.bom_len(bytes)
+    let cur = csv.Cursor.new(start_at, 1u64)
+    let rec = csv.OwnedRecord.new()
+
+    let headers = Vec.new<str>()
+    let expected_cols: u64 = 0u64
+    let rows: u64 = 0u64
+    let est_elems = bytes.len() / 8u64
+    let values = Vec.with_capacity<f64>(est_elems)
+
+    let cur_line: u64 = 1u64
+    if opts.has_header {
+        let first = try {
+            cur.next_record(bytes, copts, mut rec)?
+        } catch {
+            e => fail map_csv_error(e)
+        }
+        let .Some(hdr_row) = first else {
+            fail .Empty
+        }
+        expected_cols = rec.len()
+        if expected_cols == 0u64 {
+            fail .Empty
+        }
+        for j in 0u64..expected_cols {
+            let raw_field = rec.field(j)
+            let trimmed = if opts.trim_whitespace { trim_ascii_bytes(raw_field) } else { raw_field }
+            let name = try {
+                std.text.from_utf8_slice(trimmed)?
+            } catch {
+                std.Malformed => fail .Csv { line: cur_line, col: j }
+            }
+            headers.push(move name)
+        }
+        cur_line = hdr_row.line
+    }
+
+    loop {
+        let next = try {
+            cur.next_record(bytes, copts, mut rec)?
+        } catch {
+            e => fail map_csv_error(e)
+        }
+        let .Some(row) = next else {
+            break
+        }
+        let n_fields = rec.len()
+        let is_blank = n_fields == 0u64 || (n_fields == 1u64 && trim_ascii_bytes(rec.field(0u64)).len() == 0u64)
+        if opts.skip_blank_lines && is_blank {
+            cur_line = row.line
+            continue
+        }
+        if expected_cols == 0u64 {
+            expected_cols = n_fields
+            if expected_cols == 0u64 {
+                fail .Empty
+            }
+        } else if n_fields != expected_cols {
+            fail .Csv { line: cur_line, col: n_fields }
+        }
+
+        for j in 0u64..expected_cols {
+            let raw_field = rec.field(j)
+            let field = if opts.trim_whitespace { trim_ascii_bytes(raw_field) } else { raw_field }
+            let val = try {
+                std.num.parse_f64_bytes(field)?
+            } catch {
+                std.Malformed => fail .Csv { line: cur_line, col: j }
+            }
+            if !val.is_finite() {
+                fail .NonFinite { index: values.len() }
+            }
+            values.push(val)
+        }
+        rows += 1u64
+        cur_line = row.line
+    }
+
+    if rows == 0u64 || expected_cols == 0u64 {
+        fail .Empty
+    }
+    let mat = Matrix.new(rows, expected_cols, move values)?
+    CsvTable { headers: move headers, data: move mat }
+}
+
+/// Read a CSV/TSV file from disk via `std.sys.Fs` and parse it into a `CsvTable`.
+pub fn load_csv_file(path: str, opts: CsvOptions) -> CsvTable
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let raw = std.sys.Fs.read(path)?
+    parse_csv_bytes(raw, opts)?
+}
+
+/// Split a `CsvTable` into feature matrix `X` (all columns except `target_col`) and target `y`.
+pub fn CsvTable.split_col(t: CsvTable, target_col: u64) -> (Matrix, Vec<f64>) fails { Error } {
+    let rows = t.data.rows
+    let cols = t.data.cols
+    if rows == 0u64 || cols < 2u64 {
+        fail .Empty
+    }
+    if target_col >= cols {
+        fail .IndexOutOfBounds { index: target_col, len: cols }
+    }
+    let out_cols = cols - 1u64
+    let x_vals = Vec.with_capacity<f64>(rows * out_cols)
+    let y_vals = Vec.with_capacity<f64>(rows)
+    for r in 0u64..rows {
+        let base = r * cols
+        for c in 0u64..cols {
+            let v = t.data.data[base + c]
+            if c == target_col {
+                y_vals.push(v)
+            } else {
+                x_vals.push(v)
+            }
+        }
+    }
+    let x = Matrix.new(rows, out_cols, move x_vals)?
+    (move x, move y_vals)
+}
