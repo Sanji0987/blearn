@@ -705,7 +705,14 @@ pub fn mean_absolute_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.c
         let inv_n = 1.0 / n.to_f64()
         let scaled = 0.0
         for k in 0u64..n {
-            scaled += (y_true[k] * inv_n - y_pred[k] * inv_n).abs()
+            let diff = (y_true[k] - y_pred[k]).abs()
+            if diff.is_finite() {
+                scaled += diff * inv_n
+            } else {
+                // Opposite-sign values whose difference overflows f64::MAX: exact power-of-two pre-scale.
+                let diff_s = (y_true[k] * 0.25 - y_pred[k] * 0.25).abs()
+                scaled += (diff_s * inv_n) * 4.0
+            }
         }
         return scaled
     }
@@ -734,7 +741,14 @@ pub fn mean_absolute_error_weighted(
         let w = sample_weight[i]
         if w > 0.0 {
             let wn = (w / max_w) / w_scaled_sum
-            total += (y_true[i] * wn - y_pred[i] * wn).abs()
+            let diff = (y_true[i] - y_pred[i]).abs()
+            if diff.is_finite() {
+                total += diff * wn
+            } else {
+                // Opposite-sign values whose difference overflows f64::MAX: exact power-of-two pre-scale.
+                let diff_s = (y_true[i] * 0.25 - y_pred[i] * 0.25).abs()
+                total += (diff_s * wn) * 4.0
+            }
         }
     }
     total
