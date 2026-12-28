@@ -1,0 +1,204 @@
+namespace blearn.core
+
+/// Block size for SIMD leaf reductions feeding [[PairwiseSum]] and [[ColPairwiseSum]].
+///
+/// With 2× `f64x4` (8-wide) unrolling inside each 64-element block, each SIMD lane performs at most
+/// 8 additions before merging into the binary pairwise tree, bounding total accumulation depth to
+/// `<= 11 + log2(n / 64)` while staying at full memory bandwidth.
+pub const PAIRWISE_BLOCK: u64 = 64u64
+
+/// Iterative `O(log N)` pairwise summation accumulator (zero heap allocation, zero recursion).
+///
+/// Maintains a 48-level binary carry stack where `stack[k]` stores the sum of `2^k` pushed terms
+/// or block sums (supporting up to `2^48` entries). Merging occurs in amortized `O(1)` time per
+/// push, and [[PairwiseSum.finish]] combines pending levels from smallest to largest subtree.
+pub struct PairwiseSum {
+    priv stack: [f64; 48]
+    priv count: u64
+}
+
+/// Construct an empty [[PairwiseSum]] accumulator.
+@inline(always)
+pub fn PairwiseSum.new() -> PairwiseSum {
+    PairwiseSum { stack: [0.0; 48], count: 0u64 }
+}
+
+/// Push one scalar value or pre-reduced block sum into the binary pairwise tree.
+@inline(always)
+pub fn PairwiseSum.add(mut p: PairwiseSum, val: f64) {
+    let s = val
+    let c = p.count
+    let lvl: u64 = 0u64
+    while (c & 1u64) == 1u64 && lvl < 47u64 {
+        s = p.stack[lvl] + s
+        c = c >> 1u64
+        lvl += 1u64
+    }
+    p.stack[lvl] = s
+    p.count += 1u64
+}
+
+/// Collapse all pending tree levels from smallest to largest subtree into the final `f64` sum.
+pub fn PairwiseSum.finish(p: PairwiseSum) -> f64 {
+    let total = 0.0
+    let c = p.count
+    let lvl: u64 = 0u64
+    while c > 0u64 && lvl < 48u64 {
+        if (c & 1u64) == 1u64 {
+            total = p.stack[lvl] + total
+        }
+        c = c >> 1u64
+        lvl += 1u64
+    }
+    total
+}
+
+/// Exact number of carry-stack levels required for `n_blocks` blocks (`ceil(log2(n_blocks + 1))`).
+priv fn levels_for_blocks(n_blocks: u64) -> u64 {
+    if n_blocks <= 1u64 {
+        return 1u64
+    }
+    let lvls: u64 = 0u64
+    let rem = n_blocks
+    while rem > 0u64 {
+        lvls += 1u64
+        rem = rem >> 1u64
+    }
+    if lvls > 48u64 { 48u64 } else { lvls }
+}
+
+/// Accumulate `dst[0..cols] += src[src_off..src_off + cols]` using `f64x4` SIMD.
+pub fn add_row_simd(mut dst: [f64], src: [f64], src_off: u64, cols: u64) {
+    let c4_end = (cols / 4u64) * 4u64
+    let c: u64 = 0u64
+    while c < c4_end {
+        let s = std.simd.f64x4.load_slice(dst, c) + std.simd.f64x4.load_slice(src, src_off + c)
+        s.store_slice(mut dst, c)
+        c += 4u64
+    }
+    while c < cols {
+        dst[c] += src[src_off + c]
+        c += 1u64
+    }
+}
+
+/// Pairwise sum of a `[f64]` slice using 8-wide (`2 × f64x4`) SIMD leaf blocks feeding [[PairwiseSum]].
+///
+/// Reduces worst-case floating-point accumulation error from `O(n * eps)` to `O(eps * log n)`
+/// with `O(n)` total work and zero heap allocations.
+pub fn pairwise_sum(xs: [f64]) -> f64 {
+    let n = xs.len()
+    let pw = PairwiseSum.new()
+    let i: u64 = 0u64
+    while i < n {
+        let blk_end = if i + PAIRWISE_BLOCK <= n { i + PAIRWISE_BLOCK } else { n }
+        let v0 = std.simd.f64x4.splat(0.0)
+        let v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            v0 = v0 + std.simd.f64x4.load_slice(xs, i)
+            v1 = v1 + std.simd.f64x4.load_slice(xs, i + 4u64)
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            v0 = v0 + std.simd.f64x4.load_slice(xs, i)
+            i += 4u64
+        }
+        let blk_sum = (v0 + v1).reduce_add()
+        if i < blk_end {
+            let tail = PairwiseSum.new()
+            while i < blk_end {
+                tail.add(xs[i])
+                i += 1u64
+            }
+            blk_sum += tail.finish()
+        }
+        pw.add(blk_sum)
+    }
+    pw.finish()
+}
+
+/// Pairwise sum of `xs[i] * scale` (overflow-safe scaled mean helper in `O(log n)` depth).
+pub fn pairwise_sum_scaled(xs: [f64], scale: f64) -> f64 {
+    let n = xs.len()
+    let sc_v = std.simd.f64x4.splat(scale)
+    let pw = PairwiseSum.new()
+    let i: u64 = 0u64
+    while i < n {
+        let blk_end = if i + PAIRWISE_BLOCK <= n { i + PAIRWISE_BLOCK } else { n }
+        let v0 = std.simd.f64x4.splat(0.0)
+        let v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            v0 = v0 + std.simd.f64x4.load_slice(xs, i) * sc_v
+            v1 = v1 + std.simd.f64x4.load_slice(xs, i + 4u64) * sc_v
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            v0 = v0 + std.simd.f64x4.load_slice(xs, i) * sc_v
+            i += 4u64
+        }
+        let blk_sum = (v0 + v1).reduce_add()
+        if i < blk_end {
+            let tail = PairwiseSum.new()
+            while i < blk_end {
+                tail.add(xs[i] * scale)
+                i += 1u64
+            }
+            blk_sum += tail.finish()
+        }
+        pw.add(blk_sum)
+    }
+    pw.finish()
+}
+
+/// Row-block `O(log R)` pairwise column accumulator for cache-friendly row-major matrix reductions.
+///
+/// Allocates `ceil(log2(n_blocks + 1)) × cols` scratch storage (e.g., ~3.5 KiB for `100k × 40`),
+/// merging each `PAIRWISE_BLOCK`-row partial vector in L1 cache via `f64x4` SIMD.
+pub struct ColPairwiseSum {
+    priv stack: Vec<f64>
+    priv cols: u64
+    priv max_levels: u64
+    priv count: u64
+}
+
+/// Construct a column-wise pairwise accumulator for `cols` columns over `n_rows` total rows.
+pub fn ColPairwiseSum.new(cols: u64, n_rows: u64) -> ColPairwiseSum {
+    let n_blocks = if n_rows == 0u64 { 1u64 } else { (n_rows + PAIRWISE_BLOCK - 1u64) / PAIRWISE_BLOCK }
+    let max_levels = levels_for_blocks(n_blocks)
+    ColPairwiseSum {
+        stack: Vec.filled<f64>(max_levels * cols, 0.0),
+        cols,
+        max_levels,
+        count: 0u64,
+    }
+}
+
+/// Merge a `cols`-length row-block sum `blk` into the column-wise binary carry stack.
+/// `blk` is used as scratch during carry propagation and should be zeroed by the caller before reuse.
+pub fn ColPairwiseSum.add_block(mut cp: ColPairwiseSum, mut blk: [f64]) {
+    let c = cp.count
+    let lvl: u64 = 0u64
+    while (c & 1u64) == 1u64 && lvl + 1u64 < cp.max_levels {
+        add_row_simd(mut blk, cp.stack, lvl * cp.cols, cp.cols)
+        c = c >> 1u64
+        lvl += 1u64
+    }
+    let dst_off = lvl * cp.cols
+    let _ = std.slice.copy_from(mut cp.stack.slice_mut(dst_off, dst_off + cp.cols), blk)
+    cp.count += 1u64
+}
+
+/// Collapse all pending tree levels from smallest to largest subtree into the final `cols` vector.
+pub fn ColPairwiseSum.finish(cp: ColPairwiseSum) -> Vec<f64> {
+    let out = Vec.filled<f64>(cp.cols, 0.0)
+    let c = cp.count
+    let lvl: u64 = 0u64
+    while c > 0u64 && lvl < cp.max_levels {
+        if (c & 1u64) == 1u64 {
+            add_row_simd(mut out, cp.stack, lvl * cp.cols, cp.cols)
+        }
+        c = c >> 1u64
+        lvl += 1u64
+    }
+    out
+}

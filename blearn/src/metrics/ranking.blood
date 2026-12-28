@@ -107,7 +107,9 @@ pub fn roc_auc_score(y_true: [i64], y_score: [f64]) -> f64 fails { blearn.core.E
     }
 
     let neg_below = 0.0
-    let concordant = 0.0
+    let concordant_pw = blearn.core.PairwiseSum.new()
+    let blk_conc = 0.0
+    let blk_cnt: u64 = 0u64
     let start: u64 = 0u64
     while start < n {
         let s = pairs[start].score
@@ -124,12 +126,21 @@ pub fn roc_auc_score(y_true: [i64], y_score: [f64]) -> f64 fails { blearn.core.E
         }
         let pf = pos_g.to_f64()
         let nf = neg_g.to_f64()
-        concordant += pf * (neg_below + 0.5 * nf)
+        blk_conc += pf * (neg_below + 0.5 * nf)
+        blk_cnt += 1u64
+        if blk_cnt == blearn.core.PAIRWISE_BLOCK {
+            concordant_pw.add(blk_conc)
+            blk_conc = 0.0
+            blk_cnt = 0u64
+        }
         neg_below += nf
         start = end
     }
+    if blk_cnt > 0u64 {
+        concordant_pw.add(blk_conc)
+    }
 
-    concordant / (n_pos.to_f64() * n_neg.to_f64())
+    concordant_pw.finish() / (n_pos.to_f64() * n_neg.to_f64())
 }
 
 /// Sample-weighted binary ROC AUC matching `sklearn.metrics.roc_auc_score(..., sample_weight=...)`.
@@ -184,22 +195,42 @@ pub fn roc_auc_score_weighted(
     let inv_neg = if use_mul_neg { 1.0 / max_neg_w } else { 0.0 }
 
     let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
-    let total_pos_w = 0.0
-    let total_neg_w = 0.0
+    let total_pos_pw = blearn.core.PairwiseSum.new()
+    let total_neg_pw = blearn.core.PairwiseSum.new()
+    let blk_pos = 0.0
+    let blk_neg = 0.0
+    let pos_cnt: u64 = 0u64
+    let neg_cnt: u64 = 0u64
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
             if y_true[i] == pos_label {
                 let ws = if use_mul_pos { w * inv_pos } else { w / max_pos_w }
-                total_pos_w += ws
+                blk_pos += ws
+                pos_cnt += 1u64
+                if pos_cnt == blearn.core.PAIRWISE_BLOCK {
+                    total_pos_pw.add(blk_pos)
+                    blk_pos = 0.0
+                    pos_cnt = 0u64
+                }
                 pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 1u8 })
             } else {
                 let ws = if use_mul_neg { w * inv_neg } else { w / max_neg_w }
-                total_neg_w += ws
+                blk_neg += ws
+                neg_cnt += 1u64
+                if neg_cnt == blearn.core.PAIRWISE_BLOCK {
+                    total_neg_pw.add(blk_neg)
+                    blk_neg = 0.0
+                    neg_cnt = 0u64
+                }
                 pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 0u8 })
             }
         }
     }
+    if pos_cnt > 0u64 { total_pos_pw.add(blk_pos) }
+    if neg_cnt > 0u64 { total_neg_pw.add(blk_neg) }
+    let total_pos_w = total_pos_pw.finish()
+    let total_neg_w = total_neg_pw.finish()
 
     pairs.sort_unstable_by { a, b =>
         if a.score < b.score {
@@ -213,7 +244,9 @@ pub fn roc_auc_score_weighted(
 
     let m = pairs.len()
     let neg_below = 0.0
-    let concordant = 0.0
+    let concordant_pw = blearn.core.PairwiseSum.new()
+    let blk_conc = 0.0
+    let blk_cnt: u64 = 0u64
     let start: u64 = 0u64
     while start < m {
         let s = pairs[start].score
@@ -228,12 +261,21 @@ pub fn roc_auc_score_weighted(
             }
             end += 1u64
         }
-        concordant += pos_w * (neg_below + 0.5 * neg_w)
+        blk_conc += pos_w * (neg_below + 0.5 * neg_w)
+        blk_cnt += 1u64
+        if blk_cnt == blearn.core.PAIRWISE_BLOCK {
+            concordant_pw.add(blk_conc)
+            blk_conc = 0.0
+            blk_cnt = 0u64
+        }
         neg_below += neg_w
         start = end
     }
+    if blk_cnt > 0u64 {
+        concordant_pw.add(blk_conc)
+    }
 
-    (concordant / (total_pos_w * total_neg_w)).clamp(0.0, 1.0)
+    (concordant_pw.finish() / (total_pos_w * total_neg_w)).clamp(0.0, 1.0)
 }
 
 /// Compute the binary ROC curve (`fpr`, `tpr`, `thresholds`) matching `sklearn.metrics.roc_curve`
@@ -287,8 +329,8 @@ pub fn roc_curve(
     }
 
     let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
-    let total_pos = 0.0
-    let total_neg = 0.0
+    let total_pos_pw = blearn.core.PairwiseSum.new()
+    let total_neg_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let w = match sample_weight {
             .None => 1.0
@@ -297,15 +339,17 @@ pub fn roc_curve(
         if w > 0.0 {
             if y_true[i] == pos_label {
                 let ws = w / max_pos_w
-                total_pos += ws
+                total_pos_pw.add(ws)
                 pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 1u8 })
             } else {
                 let ws = w / max_neg_w
-                total_neg += ws
+                total_neg_pw.add(ws)
                 pairs.push(WeightedScoreLabel { score: y_score[i], weight: ws, label: 0u8 })
             }
         }
     }
+    let total_pos = total_pos_pw.finish()
+    let total_neg = total_neg_pw.finish()
 
     // Sort descending by score so cumulative sums trace thresholds from +Inf down to min(score).
     pairs.sort_unstable_by { a, b =>
@@ -349,13 +393,13 @@ pub fn roc_curve(
     RocCurve { fpr: move fpr, tpr: move tpr, thresholds: move thresholds }
 }
 
-/// Trapezoidal area under a monotone curve `(x, y)`.
+/// Trapezoidal area under a monotone curve `(x, y)` via pairwise summation.
 priv fn trapezoid_auc(x: [f64], y: [f64]) -> f64 {
-    let area = 0.0
+    let area_pw = blearn.core.PairwiseSum.new()
     for i in 1u64..x.len() {
-        area += (x[i] - x[i - 1u64]) * 0.5 * (y[i] + y[i - 1u64])
+        area_pw.add((x[i] - x[i - 1u64]) * 0.5 * (y[i] + y[i - 1u64]))
     }
-    area
+    area_pw.finish()
 }
 
 /// Partial binary ROC AUC up to `max_fpr in (0.0, 1.0]` with McClish standardization

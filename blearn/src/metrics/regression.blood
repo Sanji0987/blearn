@@ -44,14 +44,14 @@ pub fn validate_sample_weight_scale(sw: [f64], expected_len: u64) -> (f64, f64) 
     if max_w <= 0.0 {
         fail .BadOption
     }
-    let scaled_sum = 0.0
+    let scaled_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..expected_len {
         let w = sw[i]
         if w > 0.0 {
-            scaled_sum += w / max_w
+            scaled_pw.add(w / max_w)
         }
     }
-    (max_w, scaled_sum)
+    (max_w, scaled_pw.finish())
 }
 
 /// Validate optional `sample_weight` slice: matching length, finite, non-negative, positive sum.
@@ -99,11 +99,12 @@ priv fn r2_unweighted_scaled(
     let max_p = blearn.core.max_abs_slice(y_pred)
     let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
 
-    let mu_s = 0.0
+    let mu_pw = blearn.core.PairwiseSum.new()
     let inv_n = 1.0 / n_f
     for i in 0u64..n {
-        mu_s += (y_true[i] * pre) * inv_n
+        mu_pw.add((y_true[i] * pre) * inv_n)
     }
+    let mu_s = mu_pw.finish()
 
     let scale_t = 0.0
     let scale_r = 0.0
@@ -120,13 +121,15 @@ priv fn r2_unweighted_scaled(
         return (r2_zero_denom(scale_r, force_finite), 0.0)
     }
 
-    let ss_tot_u = 0.0
-    let sum_dev_u = 0.0
+    let ss_tot_pw = blearn.core.PairwiseSum.new()
+    let sum_dev_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let dt = (y_true[i] * pre - mu_s) / scale_t
-        sum_dev_u += dt
-        ss_tot_u = std.f64.fma(dt, dt, ss_tot_u)
+        sum_dev_pw.add(dt)
+        ss_tot_pw.add(dt * dt)
     }
+    let ss_tot_u = ss_tot_pw.finish()
+    let sum_dev_u = sum_dev_pw.finish()
     let denom_u = ss_tot_u - (sum_dev_u * sum_dev_u) / n_f
     if denom_u <= 0.0 {
         return (r2_zero_denom(scale_r, force_finite), 0.0)
@@ -137,17 +140,18 @@ priv fn r2_unweighted_scaled(
         return (1.0, raw_denom)
     }
 
-    let ss_res_u = 0.0
+    let ss_res_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let dr = (y_true[i] * pre - y_pred[i] * pre) / scale_r
-        ss_res_u = std.f64.fma(dr, dr, ss_res_u)
+        ss_res_pw.add(dr * dr)
     }
+    let ss_res_u = ss_res_pw.finish()
     let scale_ratio = scale_r / scale_t
     let score = 1.0 - (ss_res_u / denom_u) * (scale_ratio * scale_ratio)
     (score, raw_denom)
 }
 
-/// Core unweighted R² returning `(score, denom)` with fast `f64x4` SIMD path + scaled fallback.
+/// Core unweighted R² returning `(score, denom)` with block-pairwise `2 × f64x4` SIMD + scaled fallback.
 priv fn r2_unweighted_core(
     y_true: [f64],
     y_pred: [f64],
@@ -164,34 +168,73 @@ priv fn r2_unweighted_core(
     let mu = blearn.core.mean(y_true)?
     let n_f = n.to_f64()
     let mu_v = std.simd.f64x4.splat(mu)
-    let res_v = std.simd.f64x4.splat(0.0)
-    let tot_v = std.simd.f64x4.splat(0.0)
-    let dev_v = std.simd.f64x4.splat(0.0)
+    let res_pw = blearn.core.PairwiseSum.new()
+    let tot_pw = blearn.core.PairwiseSum.new()
+    let dev_pw = blearn.core.PairwiseSum.new()
 
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let yt = std.simd.f64x4.load_slice(y_true, i)
-        let yp = std.simd.f64x4.load_slice(y_pred, i)
-        let err = yt - yp
-        let dev = yt - mu_v
-        res_v = std.simd.f64x4.fma(err, err, res_v)
-        tot_v = std.simd.f64x4.fma(dev, dev, tot_v)
-        dev_v = dev_v + dev
-        i += 4u64
-    }
-
-    let ss_res = res_v.reduce_add()
-    let ss_tot = tot_v.reduce_add()
-    let sum_dev = dev_v.reduce_add()
     while i < n {
-        let err = y_true[i] - y_pred[i]
-        let dev = y_true[i] - mu
-        ss_res = std.f64.fma(err, err, ss_res)
-        ss_tot = std.f64.fma(dev, dev, ss_tot)
-        sum_dev += dev
-        i += 1u64
+        let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+        let res_v0 = std.simd.f64x4.splat(0.0)
+        let res_v1 = std.simd.f64x4.splat(0.0)
+        let tot_v0 = std.simd.f64x4.splat(0.0)
+        let tot_v1 = std.simd.f64x4.splat(0.0)
+        let dev_v0 = std.simd.f64x4.splat(0.0)
+        let dev_v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            let yt0 = std.simd.f64x4.load_slice(y_true, i)
+            let yp0 = std.simd.f64x4.load_slice(y_pred, i)
+            let yt1 = std.simd.f64x4.load_slice(y_true, i + 4u64)
+            let yp1 = std.simd.f64x4.load_slice(y_pred, i + 4u64)
+            let err0 = yt0 - yp0
+            let err1 = yt1 - yp1
+            let dev0 = yt0 - mu_v
+            let dev1 = yt1 - mu_v
+            res_v0 = std.simd.f64x4.fma(err0, err0, res_v0)
+            res_v1 = std.simd.f64x4.fma(err1, err1, res_v1)
+            tot_v0 = std.simd.f64x4.fma(dev0, dev0, tot_v0)
+            tot_v1 = std.simd.f64x4.fma(dev1, dev1, tot_v1)
+            dev_v0 = dev_v0 + dev0
+            dev_v1 = dev_v1 + dev1
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let yt = std.simd.f64x4.load_slice(y_true, i)
+            let yp = std.simd.f64x4.load_slice(y_pred, i)
+            let err = yt - yp
+            let dev = yt - mu_v
+            res_v0 = std.simd.f64x4.fma(err, err, res_v0)
+            tot_v0 = std.simd.f64x4.fma(dev, dev, tot_v0)
+            dev_v0 = dev_v0 + dev
+            i += 4u64
+        }
+        let b_res = (res_v0 + res_v1).reduce_add()
+        let b_tot = (tot_v0 + tot_v1).reduce_add()
+        let b_dev = (dev_v0 + dev_v1).reduce_add()
+        if i < blk_end {
+            let t_res = blearn.core.PairwiseSum.new()
+            let t_tot = blearn.core.PairwiseSum.new()
+            let t_dev = blearn.core.PairwiseSum.new()
+            while i < blk_end {
+                let err = y_true[i] - y_pred[i]
+                let dev = y_true[i] - mu
+                t_res.add(err * err)
+                t_tot.add(dev * dev)
+                t_dev.add(dev)
+                i += 1u64
+            }
+            b_res += t_res.finish()
+            b_tot += t_tot.finish()
+            b_dev += t_dev.finish()
+        }
+        res_pw.add(b_res)
+        tot_pw.add(b_tot)
+        dev_pw.add(b_dev)
     }
 
+    let ss_res = res_pw.finish()
+    let ss_tot = tot_pw.finish()
+    let sum_dev = dev_pw.finish()
     let denom = ss_tot - (sum_dev * sum_dev) / n_f
     if denom >= REG_SAFE_SQ_LO && denom <= REG_SAFE_SQ_HI && ss_res >= 0.0 && ss_res <= REG_SAFE_SQ_HI && ss_res.is_finite() {
         (1.0 - ss_res / denom, denom)
@@ -237,14 +280,15 @@ priv fn r2_weighted_scaled(
     let max_p = blearn.core.max_abs_slice(y_pred)
     let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
 
-    let mu_s = 0.0
+    let mu_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
             let wn = (w / max_w) / w_scaled_sum
-            mu_s += (y_true[i] * pre) * wn
+            mu_pw.add((y_true[i] * pre) * wn)
         }
     }
+    let mu_s = mu_pw.finish()
 
     let scale_t = 0.0
     let scale_r = 0.0
@@ -263,19 +307,22 @@ priv fn r2_weighted_scaled(
         return (r2_zero_denom(scale_r, force_finite), 0.0)
     }
 
-    let ss_tot_u = 0.0
-    let sum_dev_u = 0.0
-    let wn_sum = 0.0
+    let ss_tot_pw = blearn.core.PairwiseSum.new()
+    let sum_dev_pw = blearn.core.PairwiseSum.new()
+    let wn_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
             let wn = (w / max_w) / w_scaled_sum
             let dt = (y_true[i] * pre - mu_s) / scale_t
-            wn_sum += wn
-            sum_dev_u += wn * dt
-            ss_tot_u = std.f64.fma(wn * dt, dt, ss_tot_u)
+            wn_pw.add(wn)
+            sum_dev_pw.add(wn * dt)
+            ss_tot_pw.add((wn * dt) * dt)
         }
     }
+    let ss_tot_u = ss_tot_pw.finish()
+    let sum_dev_u = sum_dev_pw.finish()
+    let wn_sum = wn_pw.finish()
     let denom_u = ss_tot_u - (sum_dev_u * sum_dev_u) / wn_sum
     if denom_u <= 0.0 {
         return (r2_zero_denom(scale_r, force_finite), 0.0)
@@ -288,22 +335,23 @@ priv fn r2_weighted_scaled(
         return (1.0, raw_denom)
     }
 
-    let ss_res_u = 0.0
+    let ss_res_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
             let wn = (w / max_w) / w_scaled_sum
             let dr = (y_true[i] * pre - y_pred[i] * pre) / scale_r
-            ss_res_u = std.f64.fma(wn * dr, dr, ss_res_u)
+            ss_res_pw.add((wn * dr) * dr)
         }
     }
+    let ss_res_u = ss_res_pw.finish()
     let scale_ratio = scale_r / scale_t
     let score = 1.0 - (ss_res_u / denom_u) * (scale_ratio * scale_ratio)
     (score, raw_denom)
 }
 
-/// Weighted R² returning `(score, weighted_denom)`: 2-pass `f64x4` SIMD fast path with
-/// cold fallback to [[r2_weighted_scaled]] for constant targets, extreme scales, or invalid inputs.
+/// Weighted R² returning `(score, weighted_denom)`: 2-pass block-pairwise `2 × f64x4` SIMD fast
+/// path with cold fallback to [[r2_weighted_scaled]] for constant targets, extreme scales, or invalid inputs.
 priv fn r2_weighted_core(
     y_true: [f64],
     y_pred: [f64],
@@ -321,31 +369,62 @@ priv fn r2_weighted_core(
         fail .BadOption
     }
 
-    // Pass 1 (SIMD): accumulate total weight, weighted sum, and detect any negative weight.
+    // Pass 1 (block-pairwise SIMD): accumulate total weight, weighted sum, and detect negative weights.
     let zero_v = std.simd.f64x4.splat(0.0)
-    let w_v = std.simd.f64x4.splat(0.0)
-    let wy_v = std.simd.f64x4.splat(0.0)
+    let w_pw = blearn.core.PairwiseSum.new()
+    let wy_pw = blearn.core.PairwiseSum.new()
     let any_neg = false
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let w = std.simd.f64x4.load_slice(sample_weight, i)
-        if (w < zero_v).any() {
-            any_neg = true
-        }
-        let yt = std.simd.f64x4.load_slice(y_true, i)
-        w_v = w_v + w
-        wy_v = std.simd.f64x4.fma(w, yt, wy_v)
-        i += 4u64
-    }
-    let w_sum = w_v.reduce_add()
-    let wy_sum = wy_v.reduce_add()
     while i < n {
-        let w = sample_weight[i]
-        if w < 0.0 { any_neg = true }
-        w_sum += w
-        wy_sum = std.f64.fma(w, y_true[i], wy_sum)
-        i += 1u64
+        let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+        let w_v0 = std.simd.f64x4.splat(0.0)
+        let w_v1 = std.simd.f64x4.splat(0.0)
+        let wy_v0 = std.simd.f64x4.splat(0.0)
+        let wy_v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            let w0 = std.simd.f64x4.load_slice(sample_weight, i)
+            let w1 = std.simd.f64x4.load_slice(sample_weight, i + 4u64)
+            if (w0 < zero_v).any() || (w1 < zero_v).any() {
+                any_neg = true
+            }
+            let yt0 = std.simd.f64x4.load_slice(y_true, i)
+            let yt1 = std.simd.f64x4.load_slice(y_true, i + 4u64)
+            w_v0 = w_v0 + w0
+            w_v1 = w_v1 + w1
+            wy_v0 = std.simd.f64x4.fma(w0, yt0, wy_v0)
+            wy_v1 = std.simd.f64x4.fma(w1, yt1, wy_v1)
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let w = std.simd.f64x4.load_slice(sample_weight, i)
+            if (w < zero_v).any() {
+                any_neg = true
+            }
+            let yt = std.simd.f64x4.load_slice(y_true, i)
+            w_v0 = w_v0 + w
+            wy_v0 = std.simd.f64x4.fma(w, yt, wy_v0)
+            i += 4u64
+        }
+        let b_w = (w_v0 + w_v1).reduce_add()
+        let b_wy = (wy_v0 + wy_v1).reduce_add()
+        if i < blk_end {
+            let t_w = blearn.core.PairwiseSum.new()
+            let t_wy = blearn.core.PairwiseSum.new()
+            while i < blk_end {
+                let w = sample_weight[i]
+                if w < 0.0 { any_neg = true }
+                t_w.add(w)
+                t_wy.add(w * y_true[i])
+                i += 1u64
+            }
+            b_w += t_w.finish()
+            b_wy += t_wy.finish()
+        }
+        w_pw.add(b_w)
+        wy_pw.add(b_wy)
     }
+    let w_sum = w_pw.finish()
+    let wy_sum = wy_pw.finish()
 
     if any_neg || !(w_sum > 0.0 && w_sum.is_finite() && wy_sum.is_finite()) {
         return r2_weighted_scaled(y_true, y_pred, sample_weight, force_finite)?
@@ -353,35 +432,77 @@ priv fn r2_weighted_core(
 
     let mu = wy_sum / w_sum
     let mu_v = std.simd.f64x4.splat(mu)
-    let res_v = std.simd.f64x4.splat(0.0)
-    let tot_v = std.simd.f64x4.splat(0.0)
-    let dev_v = std.simd.f64x4.splat(0.0)
+    let res_pw = blearn.core.PairwiseSum.new()
+    let tot_pw = blearn.core.PairwiseSum.new()
+    let dev_pw = blearn.core.PairwiseSum.new()
 
-    // Pass 2 (SIMD): fused weighted ss_res, ss_tot, and Chan deviation sum.
+    // Pass 2 (block-pairwise SIMD): fused weighted ss_res, ss_tot, and Chan deviation sum.
     let j: u64 = 0u64
-    while j + 4u64 <= n {
-        let w = std.simd.f64x4.load_slice(sample_weight, j)
-        let yt = std.simd.f64x4.load_slice(y_true, j)
-        let yp = std.simd.f64x4.load_slice(y_pred, j)
-        let err = yt - yp
-        let dev = yt - mu_v
-        res_v = std.simd.f64x4.fma(w * err, err, res_v)
-        tot_v = std.simd.f64x4.fma(w * dev, dev, tot_v)
-        dev_v = std.simd.f64x4.fma(w, dev, dev_v)
-        j += 4u64
-    }
-    let ss_res = res_v.reduce_add()
-    let ss_tot = tot_v.reduce_add()
-    let sum_dev = dev_v.reduce_add()
     while j < n {
-        let w = sample_weight[j]
-        let err = y_true[j] - y_pred[j]
-        let dev = y_true[j] - mu
-        ss_res = std.f64.fma(w * err, err, ss_res)
-        ss_tot = std.f64.fma(w * dev, dev, ss_tot)
-        sum_dev = std.f64.fma(w, dev, sum_dev)
-        j += 1u64
+        let blk_end = if j + blearn.core.PAIRWISE_BLOCK <= n { j + blearn.core.PAIRWISE_BLOCK } else { n }
+        let res_v0 = std.simd.f64x4.splat(0.0)
+        let res_v1 = std.simd.f64x4.splat(0.0)
+        let tot_v0 = std.simd.f64x4.splat(0.0)
+        let tot_v1 = std.simd.f64x4.splat(0.0)
+        let dev_v0 = std.simd.f64x4.splat(0.0)
+        let dev_v1 = std.simd.f64x4.splat(0.0)
+        while j + 8u64 <= blk_end {
+            let w0 = std.simd.f64x4.load_slice(sample_weight, j)
+            let w1 = std.simd.f64x4.load_slice(sample_weight, j + 4u64)
+            let yt0 = std.simd.f64x4.load_slice(y_true, j)
+            let yt1 = std.simd.f64x4.load_slice(y_true, j + 4u64)
+            let yp0 = std.simd.f64x4.load_slice(y_pred, j)
+            let yp1 = std.simd.f64x4.load_slice(y_pred, j + 4u64)
+            let err0 = yt0 - yp0
+            let err1 = yt1 - yp1
+            let dev0 = yt0 - mu_v
+            let dev1 = yt1 - mu_v
+            res_v0 = std.simd.f64x4.fma(w0 * err0, err0, res_v0)
+            res_v1 = std.simd.f64x4.fma(w1 * err1, err1, res_v1)
+            tot_v0 = std.simd.f64x4.fma(w0 * dev0, dev0, tot_v0)
+            tot_v1 = std.simd.f64x4.fma(w1 * dev1, dev1, tot_v1)
+            dev_v0 = std.simd.f64x4.fma(w0, dev0, dev_v0)
+            dev_v1 = std.simd.f64x4.fma(w1, dev1, dev_v1)
+            j += 8u64
+        }
+        while j + 4u64 <= blk_end {
+            let w = std.simd.f64x4.load_slice(sample_weight, j)
+            let yt = std.simd.f64x4.load_slice(y_true, j)
+            let yp = std.simd.f64x4.load_slice(y_pred, j)
+            let err = yt - yp
+            let dev = yt - mu_v
+            res_v0 = std.simd.f64x4.fma(w * err, err, res_v0)
+            tot_v0 = std.simd.f64x4.fma(w * dev, dev, tot_v0)
+            dev_v0 = std.simd.f64x4.fma(w, dev, dev_v0)
+            j += 4u64
+        }
+        let b_res = (res_v0 + res_v1).reduce_add()
+        let b_tot = (tot_v0 + tot_v1).reduce_add()
+        let b_dev = (dev_v0 + dev_v1).reduce_add()
+        if j < blk_end {
+            let t_res = blearn.core.PairwiseSum.new()
+            let t_tot = blearn.core.PairwiseSum.new()
+            let t_dev = blearn.core.PairwiseSum.new()
+            while j < blk_end {
+                let w = sample_weight[j]
+                let err = y_true[j] - y_pred[j]
+                let dev = y_true[j] - mu
+                t_res.add((w * err) * err)
+                t_tot.add((w * dev) * dev)
+                t_dev.add(w * dev)
+                j += 1u64
+            }
+            b_res += t_res.finish()
+            b_tot += t_tot.finish()
+            b_dev += t_dev.finish()
+        }
+        res_pw.add(b_res)
+        tot_pw.add(b_tot)
+        dev_pw.add(b_dev)
     }
+    let ss_res = res_pw.finish()
+    let ss_tot = tot_pw.finish()
+    let sum_dev = dev_pw.finish()
 
     let denom = ss_tot - (sum_dev * sum_dev) / w_sum
     // Guard against constant-target ULP residual (denom <= 1e-24 * w_sum * mu^2 triggers exact check)
@@ -487,11 +608,7 @@ pub fn r2_score_multi(
     let (scores, denoms) = r2_multi_eval(y_true, y_pred, sample_weight, opts)?
     let n_out = scores.len()
     match mode {
-        .UniformAverage => {
-            let acc = 0.0
-            for s in scores { acc += s }
-            acc / n_out.to_f64()
-        }
+        .UniformAverage => blearn.core.pairwise_sum(scores) / n_out.to_f64()
         .VarianceWeighted => {
             let max_d = 0.0
             for d in denoms {
@@ -499,29 +616,28 @@ pub fn r2_score_multi(
             }
             if max_d <= 0.0 || !max_d.is_finite() {
                 // Matches sklearn: fall back to uniform average when all outputs are constant.
-                let acc = 0.0
-                for s in scores { acc += s }
-                acc / n_out.to_f64()
+                blearn.core.pairwise_sum(scores) / n_out.to_f64()
             } else {
-                let w_sum = 0.0
+                let w_pw = blearn.core.PairwiseSum.new()
                 for d in denoms {
                     if d > 0.0 {
-                        w_sum += d / max_d
+                        w_pw.add(d / max_d)
                     }
                 }
-                let acc = 0.0
+                let w_sum = w_pw.finish()
+                let acc_pw = blearn.core.PairwiseSum.new()
                 for c in 0u64..n_out {
                     if denoms[c] > 0.0 {
-                        acc += scores[c] * ((denoms[c] / max_d) / w_sum)
+                        acc_pw.add(scores[c] * ((denoms[c] / max_d) / w_sum))
                     }
                 }
-                acc
+                acc_pw.finish()
             }
         }
     }
 }
 
-/// Overflow- and underflow-safe unweighted MSE fallback via L-infinity error scaling.
+/// Overflow- and underflow-safe unweighted MSE fallback via L-infinity error scaling and pairwise sum.
 priv fn mse_unweighted_scaled(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.core.Error } {
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
@@ -540,18 +656,18 @@ priv fn mse_unweighted_scaled(y_true: [f64], y_pred: [f64]) -> f64 fails { blear
     if scale == 0.0 {
         return 0.0
     }
-    let sum_sq_u = 0.0
+    let sum_sq_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let u = (y_true[i] * pre - y_pred[i] * pre) / scale
-        sum_sq_u = std.f64.fma(u, u, sum_sq_u)
+        sum_sq_pw.add(u * u)
     }
-    let rmse = (scale * (sum_sq_u / n.to_f64()).sqrt()) / pre
+    let rmse = (scale * (sum_sq_pw.finish() / n.to_f64()).sqrt()) / pre
     rmse * rmse
 }
 
 /// Mean squared error (matches `sklearn.metrics.mean_squared_error`).
 ///
-/// Uses a fast `f64x4` SIMD path on ordinary inputs and falls back to L-infinity-scaled
+/// Uses a block-pairwise `2 × f64x4` SIMD path on ordinary inputs and falls back to L-infinity-scaled
 /// accumulation when intermediate squares would overflow or underflow (e.g., returning exact
 /// `1e308` for `[-1e154, 1e154]` against `[0.0, 0.0]`).
 pub fn mean_squared_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.core.Error } {
@@ -563,19 +679,37 @@ pub fn mean_squared_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.co
         fail .Shape { expected: n, actual: y_pred.len() }
     }
 
-    let acc_v = std.simd.f64x4.splat(0.0)
+    let pw = blearn.core.PairwiseSum.new()
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let d = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
-        acc_v = std.simd.f64x4.fma(d, d, acc_v)
-        i += 4u64
-    }
-    let total = acc_v.reduce_add()
     while i < n {
-        let d = y_true[i] - y_pred[i]
-        total = std.f64.fma(d, d, total)
-        i += 1u64
+        let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+        let acc_v0 = std.simd.f64x4.splat(0.0)
+        let acc_v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            let d0 = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            let d1 = std.simd.f64x4.load_slice(y_true, i + 4u64) - std.simd.f64x4.load_slice(y_pred, i + 4u64)
+            acc_v0 = std.simd.f64x4.fma(d0, d0, acc_v0)
+            acc_v1 = std.simd.f64x4.fma(d1, d1, acc_v1)
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let d = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            acc_v0 = std.simd.f64x4.fma(d, d, acc_v0)
+            i += 4u64
+        }
+        let b_tot = (acc_v0 + acc_v1).reduce_add()
+        if i < blk_end {
+            let tail = blearn.core.PairwiseSum.new()
+            while i < blk_end {
+                let d = y_true[i] - y_pred[i]
+                tail.add(d * d)
+                i += 1u64
+            }
+            b_tot += tail.finish()
+        }
+        pw.add(b_tot)
     }
+    let total = pw.finish()
 
     if total >= REG_SAFE_SQ_LO && total <= REG_SAFE_SQ_HI {
         total / n.to_f64()
@@ -619,16 +753,16 @@ pub fn mean_squared_error_weighted(
     if scale == 0.0 {
         return 0.0
     }
-    let total_u = 0.0
+    let total_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
             let wn = (w / max_w) / w_scaled_sum
             let u = (y_true[i] * pre - y_pred[i] * pre) / scale
-            total_u = std.f64.fma(u * u, wn, total_u)
+            total_pw.add((u * u) * wn)
         }
     }
-    let rmse = (scale * total_u.sqrt()) / pre
+    let rmse = (scale * total_pw.finish().sqrt()) / pre
     rmse * rmse
 }
 
@@ -669,12 +803,10 @@ pub fn mean_squared_error_multi(
     sample_weight: Option<[f64]>,
 ) -> f64 fails { blearn.core.Error } {
     let raw = mean_squared_error_multi_raw(y_true, y_pred, sample_weight)?
-    let acc = 0.0
-    for v in raw { acc += v }
-    acc / raw.len().to_f64()
+    blearn.core.pairwise_sum(raw) / raw.len().to_f64()
 }
 
-/// Mean absolute error (matches `sklearn.metrics.mean_absolute_error`).
+/// Mean absolute error (matches `sklearn.metrics.mean_absolute_error`) via block-pairwise SIMD.
 pub fn mean_absolute_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.core.Error } {
     let n = y_true.len()
     if n == 0u64 {
@@ -685,36 +817,53 @@ pub fn mean_absolute_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.c
     }
 
     let zero_v = std.simd.f64x4.splat(0.0)
-    let acc_v = std.simd.f64x4.splat(0.0)
+    let pw = blearn.core.PairwiseSum.new()
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let d = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
-        let abs_d = std.simd.f64x4.select(d < zero_v, zero_v - d, d)
-        acc_v = acc_v + abs_d
-        i += 4u64
-    }
-    let total = acc_v.reduce_add()
     while i < n {
-        total += (y_true[i] - y_pred[i]).abs()
-        i += 1u64
+        let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+        let acc_v0 = std.simd.f64x4.splat(0.0)
+        let acc_v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            let d0 = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            let d1 = std.simd.f64x4.load_slice(y_true, i + 4u64) - std.simd.f64x4.load_slice(y_pred, i + 4u64)
+            acc_v0 = acc_v0 + std.simd.f64x4.select(d0 < zero_v, zero_v - d0, d0)
+            acc_v1 = acc_v1 + std.simd.f64x4.select(d1 < zero_v, zero_v - d1, d1)
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let d = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            acc_v0 = acc_v0 + std.simd.f64x4.select(d < zero_v, zero_v - d, d)
+            i += 4u64
+        }
+        let b_tot = (acc_v0 + acc_v1).reduce_add()
+        if i < blk_end {
+            let tail = blearn.core.PairwiseSum.new()
+            while i < blk_end {
+                tail.add((y_true[i] - y_pred[i]).abs())
+                i += 1u64
+            }
+            b_tot += tail.finish()
+        }
+        pw.add(b_tot)
     }
+    let total = pw.finish()
 
     if !total.is_finite() {
         blearn.core.check_finite_slice(y_true)?
         blearn.core.check_finite_slice(y_pred)?
         let inv_n = 1.0 / n.to_f64()
-        let scaled = 0.0
+        let scaled_pw = blearn.core.PairwiseSum.new()
         for k in 0u64..n {
             let diff = (y_true[k] - y_pred[k]).abs()
             if diff.is_finite() {
-                scaled += diff * inv_n
+                scaled_pw.add(diff * inv_n)
             } else {
                 // Opposite-sign values whose difference overflows f64::MAX: exact power-of-two pre-scale.
                 let diff_s = (y_true[k] * 0.25 - y_pred[k] * 0.25).abs()
-                scaled += (diff_s * inv_n) * 4.0
+                scaled_pw.add((diff_s * inv_n) * 4.0)
             }
         }
-        return scaled
+        return scaled_pw.finish()
     }
     total / n.to_f64()
 }
@@ -736,22 +885,22 @@ pub fn mean_absolute_error_weighted(
     blearn.core.check_finite_slice(y_pred)?
     let (max_w, w_scaled_sum) = validate_sample_weight_scale(sample_weight, n)?
 
-    let total = 0.0
+    let total_pw = blearn.core.PairwiseSum.new()
     for i in 0u64..n {
         let w = sample_weight[i]
         if w > 0.0 {
             let wn = (w / max_w) / w_scaled_sum
             let diff = (y_true[i] - y_pred[i]).abs()
             if diff.is_finite() {
-                total += diff * wn
+                total_pw.add(diff * wn)
             } else {
                 // Opposite-sign values whose difference overflows f64::MAX: exact power-of-two pre-scale.
                 let diff_s = (y_true[i] * 0.25 - y_pred[i] * 0.25).abs()
-                total += (diff_s * wn) * 4.0
+                total_pw.add((diff_s * wn) * 4.0)
             }
         }
     }
-    total
+    total_pw.finish()
 }
 
 /// Per-output mean absolute errors (`multioutput="raw_values"`).
@@ -791,7 +940,5 @@ pub fn mean_absolute_error_multi(
     sample_weight: Option<[f64]>,
 ) -> f64 fails { blearn.core.Error } {
     let raw = mean_absolute_error_multi_raw(y_true, y_pred, sample_weight)?
-    let acc = 0.0
-    for v in raw { acc += v }
-    acc / raw.len().to_f64()
+    blearn.core.pairwise_sum(raw) / raw.len().to_f64()
 }

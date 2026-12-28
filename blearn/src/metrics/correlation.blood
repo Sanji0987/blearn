@@ -3,10 +3,10 @@ namespace blearn.metrics
 priv const CORR_SAFE_SQ_LO: f64 = 1e-200
 priv const CORR_SAFE_SQ_HI: f64 = 1e200
 
-/// Overflow- and underflow-safe Pearson correlation via L-infinity deviation scaling.
+/// Overflow- and underflow-safe Pearson correlation via L-infinity deviation scaling and pairwise sums.
 ///
 /// Mirrors `scipy.stats.pearsonr`'s max-deviation normalization while also pre-scaling inputs
-/// above `1e307` so `x[i] - mean` cannot overflow for any finite `f64` array, and dividing
+/// above `1e300` so `x[i] - mean` cannot overflow for any finite `f64` array, and dividing
 /// directly by `xmax`/`ymax` so subnormals down to `f64::MIN_POSITIVE * eps` do not overflow.
 priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error } {
     blearn.core.check_finite_slice(x)?
@@ -30,12 +30,8 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
     let pre_x = if blearn.core.max_abs_slice(x) > 1e300 { 0.25 } else { 1.0 }
     let pre_y = if blearn.core.max_abs_slice(y) > 1e300 { 0.25 } else { 1.0 }
 
-    let mx = 0.0
-    let my = 0.0
-    for i in 0u64..n {
-        mx += (x[i] * pre_x) * inv_n
-        my += (y[i] * pre_y) * inv_n
-    }
+    let mx = blearn.core.pairwise_sum_scaled(x, pre_x * inv_n)
+    let my = blearn.core.pairwise_sum_scaled(y, pre_y * inv_n)
 
     let xmax = 0.0
     let ymax = 0.0
@@ -49,21 +45,116 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
         fail .BadOption
     }
 
-    let sum_xx = 0.0
-    let sum_yy = 0.0
-    let sum_xy = 0.0
-    let sum_dx = 0.0
-    let sum_dy = 0.0
-    for i in 0u64..n {
-        let ux = (x[i] * pre_x - mx) / xmax
-        let uy = (y[i] * pre_y - my) / ymax
-        sum_dx += ux
-        sum_dy += uy
-        sum_xx = std.f64.fma(ux, ux, sum_xx)
-        sum_yy = std.f64.fma(uy, uy, sum_yy)
-        sum_xy = std.f64.fma(ux, uy, sum_xy)
+    let xx_pw = blearn.core.PairwiseSum.new()
+    let yy_pw = blearn.core.PairwiseSum.new()
+    let xy_pw = blearn.core.PairwiseSum.new()
+    let dx_pw = blearn.core.PairwiseSum.new()
+    let dy_pw = blearn.core.PairwiseSum.new()
+
+    // Fast block-pairwise SIMD path when reciprocal scales stay safely in normal f64 range
+    // (covers 1e-200..1e200 without subnormal reciprocal overflow); direct division outside.
+    if xmax >= 1e-200 && xmax <= 1e200 && ymax >= 1e-200 && ymax <= 1e200 {
+        let inv_x = 1.0 / xmax
+        let inv_y = 1.0 / ymax
+        let px_v = std.simd.f64x4.splat(pre_x)
+        let py_v = std.simd.f64x4.splat(pre_y)
+        let mx_v = std.simd.f64x4.splat(mx)
+        let my_v = std.simd.f64x4.splat(my)
+        let ix_v = std.simd.f64x4.splat(inv_x)
+        let iy_v = std.simd.f64x4.splat(inv_y)
+        let i: u64 = 0u64
+        while i < n {
+            let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+            let xx_v0 = std.simd.f64x4.splat(0.0)
+            let xx_v1 = std.simd.f64x4.splat(0.0)
+            let yy_v0 = std.simd.f64x4.splat(0.0)
+            let yy_v1 = std.simd.f64x4.splat(0.0)
+            let xy_v0 = std.simd.f64x4.splat(0.0)
+            let xy_v1 = std.simd.f64x4.splat(0.0)
+            let dx_v0 = std.simd.f64x4.splat(0.0)
+            let dx_v1 = std.simd.f64x4.splat(0.0)
+            let dy_v0 = std.simd.f64x4.splat(0.0)
+            let dy_v1 = std.simd.f64x4.splat(0.0)
+            while i + 8u64 <= blk_end {
+                let ux0 = (std.simd.f64x4.load_slice(x, i) * px_v - mx_v) * ix_v
+                let uy0 = (std.simd.f64x4.load_slice(y, i) * py_v - my_v) * iy_v
+                let ux1 = (std.simd.f64x4.load_slice(x, i + 4u64) * px_v - mx_v) * ix_v
+                let uy1 = (std.simd.f64x4.load_slice(y, i + 4u64) * py_v - my_v) * iy_v
+                dx_v0 = dx_v0 + ux0
+                dx_v1 = dx_v1 + ux1
+                dy_v0 = dy_v0 + uy0
+                dy_v1 = dy_v1 + uy1
+                xx_v0 = std.simd.f64x4.fma(ux0, ux0, xx_v0)
+                xx_v1 = std.simd.f64x4.fma(ux1, ux1, xx_v1)
+                yy_v0 = std.simd.f64x4.fma(uy0, uy0, yy_v0)
+                yy_v1 = std.simd.f64x4.fma(uy1, uy1, yy_v1)
+                xy_v0 = std.simd.f64x4.fma(ux0, uy0, xy_v0)
+                xy_v1 = std.simd.f64x4.fma(ux1, uy1, xy_v1)
+                i += 8u64
+            }
+            while i + 4u64 <= blk_end {
+                let ux = (std.simd.f64x4.load_slice(x, i) * px_v - mx_v) * ix_v
+                let uy = (std.simd.f64x4.load_slice(y, i) * py_v - my_v) * iy_v
+                dx_v0 = dx_v0 + ux
+                dy_v0 = dy_v0 + uy
+                xx_v0 = std.simd.f64x4.fma(ux, ux, xx_v0)
+                yy_v0 = std.simd.f64x4.fma(uy, uy, yy_v0)
+                xy_v0 = std.simd.f64x4.fma(ux, uy, xy_v0)
+                i += 4u64
+            }
+            let b_xx = (xx_v0 + xx_v1).reduce_add()
+            let b_yy = (yy_v0 + yy_v1).reduce_add()
+            let b_xy = (xy_v0 + xy_v1).reduce_add()
+            let b_dx = (dx_v0 + dx_v1).reduce_add()
+            let b_dy = (dy_v0 + dy_v1).reduce_add()
+            while i < blk_end {
+                let ux = (x[i] * pre_x - mx) * inv_x
+                let uy = (y[i] * pre_y - my) * inv_y
+                b_dx += ux
+                b_dy += uy
+                b_xx = std.f64.fma(ux, ux, b_xx)
+                b_yy = std.f64.fma(uy, uy, b_yy)
+                b_xy = std.f64.fma(ux, uy, b_xy)
+                i += 1u64
+            }
+            xx_pw.add(b_xx)
+            yy_pw.add(b_yy)
+            xy_pw.add(b_xy)
+            dx_pw.add(b_dx)
+            dy_pw.add(b_dy)
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < n {
+            let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+            let b_xx = 0.0
+            let b_yy = 0.0
+            let b_xy = 0.0
+            let b_dx = 0.0
+            let b_dy = 0.0
+            while i < blk_end {
+                let ux = (x[i] * pre_x - mx) / xmax
+                let uy = (y[i] * pre_y - my) / ymax
+                b_dx += ux
+                b_dy += uy
+                b_xx = std.f64.fma(ux, ux, b_xx)
+                b_yy = std.f64.fma(uy, uy, b_yy)
+                b_xy = std.f64.fma(ux, uy, b_xy)
+                i += 1u64
+            }
+            xx_pw.add(b_xx)
+            yy_pw.add(b_yy)
+            xy_pw.add(b_xy)
+            dx_pw.add(b_dx)
+            dy_pw.add(b_dy)
+        }
     }
 
+    let sum_xx = xx_pw.finish()
+    let sum_yy = yy_pw.finish()
+    let sum_xy = xy_pw.finish()
+    let sum_dx = dx_pw.finish()
+    let sum_dy = dy_pw.finish()
     let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
     let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
     let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
@@ -73,46 +164,99 @@ priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error
     (s_xy / (s_xx.sqrt() * s_yy.sqrt())).clamp(-1.0, 1.0)
 }
 
-/// Centered two-pass SIMD Pearson correlation given precomputed means `(mx, my)`.
+/// Centered two-pass block-pairwise `2 × f64x4` SIMD Pearson correlation given precomputed means `(mx, my)`.
 priv fn pearson_centered_simd(x: [f64], mx: f64, y: [f64], my: f64) -> f64 fails { blearn.core.Error } {
     let n = x.len()
     let n_f = n.to_f64()
     let mx_v = std.simd.f64x4.splat(mx)
     let my_v = std.simd.f64x4.splat(my)
-    let xx_v = std.simd.f64x4.splat(0.0)
-    let yy_v = std.simd.f64x4.splat(0.0)
-    let xy_v = std.simd.f64x4.splat(0.0)
-    let dx_v = std.simd.f64x4.splat(0.0)
-    let dy_v = std.simd.f64x4.splat(0.0)
+    let xx_pw = blearn.core.PairwiseSum.new()
+    let yy_pw = blearn.core.PairwiseSum.new()
+    let xy_pw = blearn.core.PairwiseSum.new()
+    let dx_pw = blearn.core.PairwiseSum.new()
+    let dy_pw = blearn.core.PairwiseSum.new()
 
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let dx = std.simd.f64x4.load_slice(x, i) - mx_v
-        let dy = std.simd.f64x4.load_slice(y, i) - my_v
-        dx_v = dx_v + dx
-        dy_v = dy_v + dy
-        xx_v = std.simd.f64x4.fma(dx, dx, xx_v)
-        yy_v = std.simd.f64x4.fma(dy, dy, yy_v)
-        xy_v = std.simd.f64x4.fma(dx, dy, xy_v)
-        i += 4u64
-    }
-
-    let sum_xx = xx_v.reduce_add()
-    let sum_yy = yy_v.reduce_add()
-    let sum_xy = xy_v.reduce_add()
-    let sum_dx = dx_v.reduce_add()
-    let sum_dy = dy_v.reduce_add()
     while i < n {
-        let dx = x[i] - mx
-        let dy = y[i] - my
-        sum_dx += dx
-        sum_dy += dy
-        sum_xx = std.f64.fma(dx, dx, sum_xx)
-        sum_yy = std.f64.fma(dy, dy, sum_yy)
-        sum_xy = std.f64.fma(dx, dy, sum_xy)
-        i += 1u64
+        let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+        let xx_v0 = std.simd.f64x4.splat(0.0)
+        let xx_v1 = std.simd.f64x4.splat(0.0)
+        let yy_v0 = std.simd.f64x4.splat(0.0)
+        let yy_v1 = std.simd.f64x4.splat(0.0)
+        let xy_v0 = std.simd.f64x4.splat(0.0)
+        let xy_v1 = std.simd.f64x4.splat(0.0)
+        let dx_v0 = std.simd.f64x4.splat(0.0)
+        let dx_v1 = std.simd.f64x4.splat(0.0)
+        let dy_v0 = std.simd.f64x4.splat(0.0)
+        let dy_v1 = std.simd.f64x4.splat(0.0)
+
+        while i + 8u64 <= blk_end {
+            let dx0 = std.simd.f64x4.load_slice(x, i) - mx_v
+            let dy0 = std.simd.f64x4.load_slice(y, i) - my_v
+            let dx1 = std.simd.f64x4.load_slice(x, i + 4u64) - mx_v
+            let dy1 = std.simd.f64x4.load_slice(y, i + 4u64) - my_v
+            dx_v0 = dx_v0 + dx0
+            dx_v1 = dx_v1 + dx1
+            dy_v0 = dy_v0 + dy0
+            dy_v1 = dy_v1 + dy1
+            xx_v0 = std.simd.f64x4.fma(dx0, dx0, xx_v0)
+            xx_v1 = std.simd.f64x4.fma(dx1, dx1, xx_v1)
+            yy_v0 = std.simd.f64x4.fma(dy0, dy0, yy_v0)
+            yy_v1 = std.simd.f64x4.fma(dy1, dy1, yy_v1)
+            xy_v0 = std.simd.f64x4.fma(dx0, dy0, xy_v0)
+            xy_v1 = std.simd.f64x4.fma(dx1, dy1, xy_v1)
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let dx = std.simd.f64x4.load_slice(x, i) - mx_v
+            let dy = std.simd.f64x4.load_slice(y, i) - my_v
+            dx_v0 = dx_v0 + dx
+            dy_v0 = dy_v0 + dy
+            xx_v0 = std.simd.f64x4.fma(dx, dx, xx_v0)
+            yy_v0 = std.simd.f64x4.fma(dy, dy, yy_v0)
+            xy_v0 = std.simd.f64x4.fma(dx, dy, xy_v0)
+            i += 4u64
+        }
+
+        let b_xx = (xx_v0 + xx_v1).reduce_add()
+        let b_yy = (yy_v0 + yy_v1).reduce_add()
+        let b_xy = (xy_v0 + xy_v1).reduce_add()
+        let b_dx = (dx_v0 + dx_v1).reduce_add()
+        let b_dy = (dy_v0 + dy_v1).reduce_add()
+        if i < blk_end {
+            let t_xx = blearn.core.PairwiseSum.new()
+            let t_yy = blearn.core.PairwiseSum.new()
+            let t_xy = blearn.core.PairwiseSum.new()
+            let t_dx = blearn.core.PairwiseSum.new()
+            let t_dy = blearn.core.PairwiseSum.new()
+            while i < blk_end {
+                let dx = x[i] - mx
+                let dy = y[i] - my
+                t_dx.add(dx)
+                t_dy.add(dy)
+                t_xx.add(dx * dx)
+                t_yy.add(dy * dy)
+                t_xy.add(dx * dy)
+                i += 1u64
+            }
+            b_xx += t_xx.finish()
+            b_yy += t_yy.finish()
+            b_xy += t_xy.finish()
+            b_dx += t_dx.finish()
+            b_dy += t_dy.finish()
+        }
+        xx_pw.add(b_xx)
+        yy_pw.add(b_yy)
+        xy_pw.add(b_xy)
+        dx_pw.add(b_dx)
+        dy_pw.add(b_dy)
     }
 
+    let sum_xx = xx_pw.finish()
+    let sum_yy = yy_pw.finish()
+    let sum_xy = xy_pw.finish()
+    let sum_dx = dx_pw.finish()
+    let sum_dy = dy_pw.finish()
     let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
     let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
     let s_xy = sum_xy - (sum_dx * sum_dy) / n_f

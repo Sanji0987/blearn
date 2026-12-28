@@ -352,6 +352,57 @@ test "MatView.take_rows_into reuses allocation without reallocating across uneve
     assert dst.get(9u64, 3u64)? == 93.0
 }
 
+test "pairwise summation bounds large-N floating-point accumulation drift across 1D and column stats" {
+    // Boundary lengths around PAIRWISE_BLOCK (64) and SIMD widths (4, 8)
+    let lens: [u64; 11] = [0u64, 1u64, 2u64, 3u64, 7u64, 8u64, 63u64, 64u64, 65u64, 127u64, 129u64]
+    for n in lens {
+        let xs = Vec.with_capacity<f64>(n)
+        for i in 0u64..n {
+            xs.push((i + 1u64).to_f64())
+        }
+        let want = (n * (n + 1u64)).to_f64() * 0.5
+        assert pairwise_sum(xs) == want
+    }
+
+    // Classic large-N non-dyadic drift test: 100,000 copies of 0.1 == 10,000.0
+    // Sequential float addition drifts by ~1.9e-8 (~10^4 ULPs); pairwise stays within <1e-14 relative.
+    let n_big: u64 = 100000u64
+    let tenths = Vec.filled<f64>(n_big, 0.1)
+    let pw_total = pairwise_sum(tenths)
+    assert approx_eq(pw_total, 10000.0, 0.0, 1e-14)
+    assert approx_eq(mean(tenths)?, 0.1, 0.0, 1e-14)
+
+    // Alternating 0.1 / 0.3 over 100,000 samples: exact mean = 0.2, exact var = 0.01, exact std = 0.1
+    let alt = Vec.with_capacity<f64>(n_big)
+    for i in 0u64..n_big {
+        alt.push(if i % 2u64 == 0u64 { 0.1 } else { 0.3 })
+    }
+    assert approx_eq(mean(alt)?, 0.2, 0.0, 1e-14)
+    assert approx_eq(variance(alt, 0u64)?, 0.01, 0.0, 1e-14)
+    assert approx_eq(std_dev(alt, 0u64)?, 0.1, 0.0, 1e-14)
+
+    // Row-block ColPairwiseSum over 100,000 x 4 matrix (non-dyadic columns + exact large-offset column)
+    let mat_raw = Vec.with_capacity<f64>(n_big * 4u64)
+    for i in 0u64..n_big {
+        let sign = if i % 2u64 == 0u64 { -0.1 } else { 0.1 }
+        let d_exact = if i % 2u64 == 0u64 { -0.125 } else { 0.125 }
+        mat_raw.push(0.1)
+        mat_raw.push(0.3 + sign)
+        mat_raw.push(1e6 + d_exact)
+        mat_raw.push(0.7)
+    }
+    let mat = Matrix.new(n_big, 4u64, move mat_raw)?
+    let (cm, cv) = col_means_and_vars(mat.view(), 0u64)?
+    assert approx_eq(cm[0u64], 0.1, 0.0, 1e-14)
+    assert approx_eq(cm[1u64], 0.3, 0.0, 1e-14)
+    assert approx_eq(cm[2u64], 1e6, 0.0, 1e-14)
+    assert approx_eq(cm[3u64], 0.7, 0.0, 1e-14)
+    assert cv[0u64] == 0.0
+    assert approx_eq(cv[1u64], 0.01, 0.0, 1e-14)
+    assert approx_eq(cv[2u64], 0.015625, 0.0, 1e-14)
+    assert cv[3u64] == 0.0
+}
+
 test "CsvTable.split_col separates features and target" {
     let text: [u8] = "x1,x2,y\n1.0,2.0,10.0\n3.0,4.0,20.0\n"
     let tbl = parse_csv_bytes(text, CsvOptions {})?

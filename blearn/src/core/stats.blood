@@ -12,33 +12,6 @@ priv struct ValIdx {
     pub idx: u64
 }
 
-/// Fast 4-way SIMD sum over a slice.
-priv fn sum_slice_simd(xs: [f64]) -> f64 {
-    let n = xs.len()
-    let acc = std.simd.f64x4.splat(0.0)
-    let i: u64 = 0u64
-    while i + 4u64 <= n {
-        acc = acc + std.simd.f64x4.load_slice(xs, i)
-        i += 4u64
-    }
-    let total = acc.reduce_add()
-    while i < n {
-        total += xs[i]
-        i += 1u64
-    }
-    total
-}
-
-/// Scaled mean fallback for finite slices whose raw sum overflows `f64::MAX`.
-priv fn mean_scaled_safe(xs: [f64]) -> f64 {
-    let inv_n = 1.0 / xs.len().to_f64()
-    let total = 0.0
-    for x in xs {
-        total += x * inv_n
-    }
-    total
-}
-
 /// Maximum absolute value in a slice.
 pub fn max_abs_slice(xs: [f64]) -> f64 {
     let m = 0.0
@@ -49,21 +22,6 @@ pub fn max_abs_slice(xs: [f64]) -> f64 {
         }
     }
     m
-}
-
-/// Accumulate `dst[c] += src[row_off + c]` across `cols` elements using `f64x4` SIMD.
-priv fn add_row_simd(mut dst: [f64], src: [f64], row_off: u64, cols: u64) {
-    let c4_end = (cols / 4u64) * 4u64
-    let c: u64 = 0u64
-    while c < c4_end {
-        let s = std.simd.f64x4.load_slice(dst, c) + std.simd.f64x4.load_slice(src, row_off + c)
-        s.store_slice(mut dst, c)
-        c += 4u64
-    }
-    while c < cols {
-        dst[c] += src[row_off + c]
-        c += 1u64
-    }
 }
 
 /// Accumulate Chan-Golub-LeVeque deviations and squared deviations for one row using `f64x4` FMA.
@@ -93,45 +51,71 @@ priv fn accum_var_row_simd(
     }
 }
 
-/// Arithmetic mean of a non-empty finite slice.
+/// Arithmetic mean of a non-empty finite slice using `O(log n)` block-pairwise SIMD summation.
 pub fn mean(xs: [f64]) -> f64 fails { Error } {
     if xs.len() == 0u64 {
         fail .Empty
     }
-    let mu = sum_slice_simd(xs) / xs.len().to_f64()
+    let mu = pairwise_sum(xs) / xs.len().to_f64()
     if !mu.is_finite() {
         check_finite_slice(xs)?
-        return mean_scaled_safe(xs)
+        return pairwise_sum_scaled(xs, 1.0 / xs.len().to_f64())
     }
     mu
 }
 
-/// Fast-path Chan-Golub-LeVeque sum of squared deviations around `mu`.
+/// Fast-path Chan-Golub-LeVeque sum of squared deviations around `mu` via block-pairwise SIMD.
 priv fn sum_sq_dev_simd(xs: [f64], mu: f64) -> f64 {
     let n = xs.len()
     let mu_v = std.simd.f64x4.splat(mu)
-    let sq_v = std.simd.f64x4.splat(0.0)
-    let diff_v = std.simd.f64x4.splat(0.0)
+    let sq_pw = PairwiseSum.new()
+    let diff_pw = PairwiseSum.new()
     let i: u64 = 0u64
-    while i + 4u64 <= n {
-        let d = std.simd.f64x4.load_slice(xs, i) - mu_v
-        diff_v = diff_v + d
-        sq_v = std.simd.f64x4.fma(d, d, sq_v)
-        i += 4u64
-    }
-    let sum_sq = sq_v.reduce_add()
-    let sum_diff = diff_v.reduce_add()
     while i < n {
-        let d = xs[i] - mu
-        sum_diff += d
-        sum_sq = std.f64.fma(d, d, sum_sq)
-        i += 1u64
+        let blk_end = if i + PAIRWISE_BLOCK <= n { i + PAIRWISE_BLOCK } else { n }
+        let sq_v0 = std.simd.f64x4.splat(0.0)
+        let sq_v1 = std.simd.f64x4.splat(0.0)
+        let diff_v0 = std.simd.f64x4.splat(0.0)
+        let diff_v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            let d0 = std.simd.f64x4.load_slice(xs, i) - mu_v
+            let d1 = std.simd.f64x4.load_slice(xs, i + 4u64) - mu_v
+            diff_v0 = diff_v0 + d0
+            diff_v1 = diff_v1 + d1
+            sq_v0 = std.simd.f64x4.fma(d0, d0, sq_v0)
+            sq_v1 = std.simd.f64x4.fma(d1, d1, sq_v1)
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let d = std.simd.f64x4.load_slice(xs, i) - mu_v
+            diff_v0 = diff_v0 + d
+            sq_v0 = std.simd.f64x4.fma(d, d, sq_v0)
+            i += 4u64
+        }
+        let b_sq = (sq_v0 + sq_v1).reduce_add()
+        let b_diff = (diff_v0 + diff_v1).reduce_add()
+        if i < blk_end {
+            let t_sq = PairwiseSum.new()
+            let t_diff = PairwiseSum.new()
+            while i < blk_end {
+                let d = xs[i] - mu
+                t_diff.add(d)
+                t_sq.add(d * d)
+                i += 1u64
+            }
+            b_sq += t_sq.finish()
+            b_diff += t_diff.finish()
+        }
+        sq_pw.add(b_sq)
+        diff_pw.add(b_diff)
     }
+    let sum_sq = sq_pw.finish()
+    let sum_diff = diff_pw.finish()
     let ss = sum_sq - (sum_diff * sum_diff) / n.to_f64()
     if ss < 0.0 { 0.0 } else { ss }
 }
 
-/// Overflow- and underflow-safe standard deviation using L-infinity deviation scaling.
+/// Overflow- and underflow-safe standard deviation using L-infinity deviation scaling and pairwise sums.
 priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
     check_finite_slice(xs)?
     let n = xs.len()
@@ -148,11 +132,12 @@ priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
     // with zero rounding error.
     let pre = if max_abs_slice(xs) > 1e300 { 0.25 } else { 1.0 }
 
-    let mu_s = 0.0
+    let mu_pw = PairwiseSum.new()
     let inv_n = 1.0 / n_f
     for x in xs {
-        mu_s += (x * pre) * inv_n
+        mu_pw.add((x * pre) * inv_n)
     }
+    let mu_s = mu_pw.finish()
 
     let max_dev = 0.0
     for x in xs {
@@ -165,13 +150,15 @@ priv fn std_dev_scaled_safe(xs: [f64], ddof: u64) -> f64 fails { Error } {
         return 0.0
     }
 
-    let sum_sq = 0.0
-    let sum_diff = 0.0
+    let sum_sq_pw = PairwiseSum.new()
+    let sum_diff_pw = PairwiseSum.new()
     for x in xs {
         let u = (x * pre - mu_s) / max_dev
-        sum_diff += u
-        sum_sq = std.f64.fma(u, u, sum_sq)
+        sum_diff_pw.add(u)
+        sum_sq_pw.add(u * u)
     }
+    let sum_sq = sum_sq_pw.finish()
+    let sum_diff = sum_diff_pw.finish()
     let ss_u = sum_sq - (sum_diff * sum_diff) / n_f
     let clamped = if ss_u < 0.0 { 0.0 } else { ss_u }
     // Multiply by `sqrt(...)` BEFORE dividing by `pre` so asymmetric distributions with
@@ -204,10 +191,11 @@ priv fn col_var_scaled_safe(x: MatView, col: u64, ddof: u64) -> f64 fails { Erro
     let n_f = n.to_f64()
     let pre = if max_abs > 1e300 { 0.25 } else { 1.0 }
     let inv_n = 1.0 / n_f
-    let mu_s = 0.0
+    let mu_pw = PairwiseSum.new()
     for r in 0u64..n {
-        mu_s += (x.data[r * x.ld + col] * pre) * inv_n
+        mu_pw.add((x.data[r * x.ld + col] * pre) * inv_n)
     }
+    let mu_s = mu_pw.finish()
     let max_dev = 0.0
     for r in 0u64..n {
         let d = (x.data[r * x.ld + col] * pre - mu_s).abs()
@@ -218,13 +206,15 @@ priv fn col_var_scaled_safe(x: MatView, col: u64, ddof: u64) -> f64 fails { Erro
     if max_dev == 0.0 {
         return 0.0
     }
-    let sum_sq = 0.0
-    let sum_diff = 0.0
+    let sum_sq_pw = PairwiseSum.new()
+    let sum_diff_pw = PairwiseSum.new()
     for r in 0u64..n {
         let u = (x.data[r * x.ld + col] * pre - mu_s) / max_dev
-        sum_diff += u
-        sum_sq = std.f64.fma(u, u, sum_sq)
+        sum_diff_pw.add(u)
+        sum_sq_pw.add(u * u)
     }
+    let sum_sq = sum_sq_pw.finish()
+    let sum_diff = sum_diff_pw.finish()
     let ss_u = sum_sq - (sum_diff * sum_diff) / n_f
     let clamped = if ss_u < 0.0 { 0.0 } else { ss_u }
     let s = (max_dev * (clamped / (n - ddof).to_f64()).sqrt()) / pre
@@ -246,7 +236,8 @@ pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
 
     let mu = mean(xs)?
     let ss = sum_sq_dev_simd(xs, mu)
-    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI {
+    let eps_guard = 1e-26 * xs.len().to_f64() * (mu * mu + 1.0)
+    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard {
         ss / (xs.len() - ddof).to_f64()
     } else {
         let s = std_dev_scaled_safe(xs, ddof)?
@@ -268,46 +259,60 @@ pub fn std_dev(xs: [f64], ddof: u64) -> f64 fails { Error } {
 
     let mu = mean(xs)?
     let ss = sum_sq_dev_simd(xs, mu)
-    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI {
+    let eps_guard = 1e-26 * xs.len().to_f64() * (mu * mu + 1.0)
+    if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard {
         (ss / (xs.len() - ddof).to_f64()).sqrt()
     } else {
         std_dev_scaled_safe(xs, ddof)?
     }
 }
 
-/// Per-column arithmetic means in a single cache-friendly row-major SIMD pass.
+/// Per-column arithmetic means in a single cache-friendly row-block pairwise SIMD pass.
 pub fn col_means(x: MatView) -> Vec<f64> fails { Error } {
     check_matrix_shape(x)?
     let cols = x.cols
-    let sums = Vec.filled<f64>(cols, 0.0)
-    for r in 0u64..x.rows {
-        add_row_simd(mut sums, x.data, r * x.ld, cols)
+    let rows = x.rows
+    let pw = ColPairwiseSum.new(cols, rows)
+    let blk = Vec.filled<f64>(cols, 0.0)
+    let r: u64 = 0u64
+    while r < rows {
+        let blk_end = if r + PAIRWISE_BLOCK <= rows { r + PAIRWISE_BLOCK } else { rows }
+        for c in 0u64..cols {
+            blk[c] = 0.0
+        }
+        while r < blk_end {
+            add_row_simd(mut blk, x.data, r * x.ld, cols)
+            r += 1u64
+        }
+        pw.add_block(mut blk)
     }
+    let sums = pw.finish()
 
-    let inv_n = 1.0 / x.rows.to_f64()
+    let n_f = rows.to_f64()
     let any_non_finite = false
     for c in 0u64..cols {
-        sums[c] = sums[c] * inv_n
+        sums[c] = sums[c] / n_f
         if !sums[c].is_finite() {
             any_non_finite = true
         }
     }
     if any_non_finite {
         check_finite_matrix(x)?
+        let inv_n = 1.0 / n_f
         for c in 0u64..cols {
             if !sums[c].is_finite() {
-                let s = 0.0
-                for r in 0u64..x.rows {
-                    s += x.data[r * x.ld + c] * inv_n
+                let s_pw = PairwiseSum.new()
+                for rr in 0u64..rows {
+                    s_pw.add(x.data[rr * x.ld + c] * inv_n)
                 }
-                sums[c] = s
+                sums[c] = s_pw.finish()
             }
         }
     }
     sums
 }
 
-/// Per-column means and variances (with `ddof`) in two row-major SIMD passes.
+/// Per-column means and variances (with `ddof`) in two row-block pairwise SIMD passes.
 ///
 /// Uses the corrected two-pass Chan-Golub-LeVeque formula without transposing `x`.
 pub fn col_means_and_vars(x: MatView, ddof: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
@@ -317,20 +322,38 @@ pub fn col_means_and_vars(x: MatView, ddof: u64) -> (Vec<f64>, Vec<f64>) fails {
     }
 
     let cols = x.cols
-    let n_f = x.rows.to_f64()
-    let denom = (x.rows - ddof).to_f64()
+    let rows = x.rows
+    let n_f = rows.to_f64()
+    let denom = (rows - ddof).to_f64()
     let means = col_means(x)?
 
-    let sum_sq = Vec.filled<f64>(cols, 0.0)
-    let sum_diff = Vec.filled<f64>(cols, 0.0)
-    for r in 0u64..x.rows {
-        accum_var_row_simd(mut sum_sq, mut sum_diff, means, x.data, r * x.ld, cols)
+    let sq_pw = ColPairwiseSum.new(cols, rows)
+    let diff_pw = ColPairwiseSum.new(cols, rows)
+    let blk_sq = Vec.filled<f64>(cols, 0.0)
+    let blk_diff = Vec.filled<f64>(cols, 0.0)
+    let r: u64 = 0u64
+    while r < rows {
+        let blk_end = if r + PAIRWISE_BLOCK <= rows { r + PAIRWISE_BLOCK } else { rows }
+        for c in 0u64..cols {
+            blk_sq[c] = 0.0
+            blk_diff[c] = 0.0
+        }
+        while r < blk_end {
+            accum_var_row_simd(mut blk_sq, mut blk_diff, means, x.data, r * x.ld, cols)
+            r += 1u64
+        }
+        sq_pw.add_block(mut blk_sq)
+        diff_pw.add_block(mut blk_diff)
     }
+    let sum_sq = sq_pw.finish()
+    let sum_diff = diff_pw.finish()
 
     for c in 0u64..cols {
         let sd = sum_diff[c]
         let ss = sum_sq[c] - (sd * sd) / n_f
-        if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI {
+        let mu = means[c]
+        let eps_guard = 1e-26 * n_f * (mu * mu + 1.0)
+        if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard {
             sum_sq[c] = ss / denom
         } else {
             sum_sq[c] = col_var_scaled_safe(x, c, ddof)?
