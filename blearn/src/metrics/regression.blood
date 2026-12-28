@@ -183,20 +183,14 @@ priv fn r2_unweighted_core(
     }
 }
 
-/// Weighted R² returning `(score, weighted_denom)` with Chan correction and L-infinity scaling.
-priv fn r2_weighted_core(
+/// Overflow-, underflow-, and constant-target-safe weighted R² fallback.
+priv fn r2_weighted_scaled(
     y_true: [f64],
     y_pred: [f64],
     sample_weight: [f64],
     force_finite: bool,
 ) -> (f64, f64) fails { blearn.core.Error } {
     let n = y_true.len()
-    if n != y_pred.len() {
-        fail .Shape { expected: n, actual: y_pred.len() }
-    }
-    if n < 2u64 {
-        fail .BadOption
-    }
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
     let w_sum = validate_sample_weight(sample_weight, n)?
@@ -286,6 +280,103 @@ priv fn r2_weighted_core(
     let scale_ratio = scale_r / scale_t
     let score = 1.0 - (ss_res_u / denom_u) * (scale_ratio * scale_ratio)
     (score, raw_denom)
+}
+
+/// Weighted R² returning `(score, weighted_denom)`: 2-pass `f64x4` SIMD fast path with
+/// cold fallback to [[r2_weighted_scaled]] for constant targets, extreme scales, or invalid inputs.
+priv fn r2_weighted_core(
+    y_true: [f64],
+    y_pred: [f64],
+    sample_weight: [f64],
+    force_finite: bool,
+) -> (f64, f64) fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n != y_pred.len() {
+        fail .Shape { expected: n, actual: y_pred.len() }
+    }
+    if sample_weight.len() != n {
+        fail .Shape { expected: n, actual: sample_weight.len() }
+    }
+    if n < 2u64 {
+        fail .BadOption
+    }
+
+    // Pass 1 (SIMD): accumulate total weight, weighted sum, and detect any negative weight.
+    let zero_v = std.simd.f64x4.splat(0.0)
+    let w_v = std.simd.f64x4.splat(0.0)
+    let wy_v = std.simd.f64x4.splat(0.0)
+    let any_neg = false
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w = std.simd.f64x4.load_slice(sample_weight, i)
+        if (w < zero_v).any() {
+            any_neg = true
+        }
+        let yt = std.simd.f64x4.load_slice(y_true, i)
+        w_v = w_v + w
+        wy_v = std.simd.f64x4.fma(w, yt, wy_v)
+        i += 4u64
+    }
+    let w_sum = w_v.reduce_add()
+    let wy_sum = wy_v.reduce_add()
+    while i < n {
+        let w = sample_weight[i]
+        if w < 0.0 { any_neg = true }
+        w_sum += w
+        wy_sum = std.f64.fma(w, y_true[i], wy_sum)
+        i += 1u64
+    }
+
+    if any_neg || !(w_sum > 0.0 && w_sum.is_finite() && wy_sum.is_finite()) {
+        return r2_weighted_scaled(y_true, y_pred, sample_weight, force_finite)?
+    }
+
+    let mu = wy_sum / w_sum
+    let mu_v = std.simd.f64x4.splat(mu)
+    let res_v = std.simd.f64x4.splat(0.0)
+    let tot_v = std.simd.f64x4.splat(0.0)
+    let dev_v = std.simd.f64x4.splat(0.0)
+
+    // Pass 2 (SIMD): fused weighted ss_res, ss_tot, and Chan deviation sum.
+    let j: u64 = 0u64
+    while j + 4u64 <= n {
+        let w = std.simd.f64x4.load_slice(sample_weight, j)
+        let yt = std.simd.f64x4.load_slice(y_true, j)
+        let yp = std.simd.f64x4.load_slice(y_pred, j)
+        let err = yt - yp
+        let dev = yt - mu_v
+        res_v = std.simd.f64x4.fma(w * err, err, res_v)
+        tot_v = std.simd.f64x4.fma(w * dev, dev, tot_v)
+        dev_v = std.simd.f64x4.fma(w, dev, dev_v)
+        j += 4u64
+    }
+    let ss_res = res_v.reduce_add()
+    let ss_tot = tot_v.reduce_add()
+    let sum_dev = dev_v.reduce_add()
+    while j < n {
+        let w = sample_weight[j]
+        let err = y_true[j] - y_pred[j]
+        let dev = y_true[j] - mu
+        ss_res = std.f64.fma(w * err, err, ss_res)
+        ss_tot = std.f64.fma(w * dev, dev, ss_tot)
+        sum_dev = std.f64.fma(w, dev, sum_dev)
+        j += 1u64
+    }
+
+    let denom = ss_tot - (sum_dev * sum_dev) / w_sum
+    // Guard against constant-target ULP residual (denom <= 1e-24 * w_sum * mu^2 triggers exact check)
+    let eps_guard = 1e-24 * w_sum * (mu * mu + 1.0)
+    if denom >= REG_SAFE_SQ_LO
+        && denom <= REG_SAFE_SQ_HI
+        && denom > eps_guard
+        && ss_res >= 0.0
+        && ss_res <= REG_SAFE_SQ_HI
+        && ss_res.is_finite()
+    {
+        (1.0 - ss_res / denom, denom)
+    } else {
+        r2_weighted_scaled(y_true, y_pred, sample_weight, force_finite)?
+    }
 }
 
 /// Coefficient of determination R² (matches `sklearn.metrics.r2_score` with `force_finite=True`).

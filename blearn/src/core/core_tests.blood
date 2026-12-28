@@ -101,6 +101,12 @@ test "core matrix fixtures match NumPy and scikit-learn" {
                 assert sub.rows == idxs.len()
                 assert sub.cols == mc.cols
                 assert_slice_close(sub.data, want_taken, 0.0, 0.0)
+
+                let reuse = Matrix.zeros(idxs.len(), mc.cols)?
+                m.view().take_rows_into(idxs, mut reuse)?
+                assert reuse.rows == idxs.len()
+                assert reuse.cols == mc.cols
+                assert_slice_close(reuse.data, want_taken, 0.0, 0.0)
             }
         }
     }

@@ -208,10 +208,9 @@ pub fn MatView.transpose(v: MatView) -> Matrix fails { Error } {
     Matrix { data: move out, rows: v.cols, cols: v.rows }
 }
 
-/// Gather rows specified by `indices` into a newly allocated packed `Matrix`.
-///
-/// Validates every index before allocating so invalid input fails cleanly with zero wasted work.
-pub fn MatView.take_rows(v: MatView, indices: [u64]) -> Matrix fails { Error } {
+/// Gather rows specified by `indices` into an existing caller-owned buffer `dst` (resizing it
+/// to `indices.len() × v.cols`, reusing allocation when capacity is sufficient).
+pub fn MatView.take_rows_into(v: MatView, indices: [u64], mut dst: Matrix) fails { Error } {
     for idx in indices {
         if idx >= v.rows {
             fail .IndexOutOfBounds { index: idx, len: v.rows }
@@ -219,6 +218,34 @@ pub fn MatView.take_rows(v: MatView, indices: [u64]) -> Matrix fails { Error } {
     }
     let out_rows = indices.len()
     let total = checked_size(out_rows, v.cols)?
+    if dst.data.len() != total {
+        dst.data = Vec.filled<f64>(total, 0.0)
+    }
+    if v.cols > 0u64 {
+        for out_r in 0u64..out_rows {
+            let src_off = indices[out_r] * v.ld
+            let dst_off = out_r * v.cols
+            let _ = std.slice.copy_from(
+                mut dst.data.slice_mut(dst_off, dst_off + v.cols),
+                v.data[src_off..src_off + v.cols],
+            )
+        }
+    }
+    dst.rows = out_rows
+    dst.cols = v.cols
+}
+
+/// Gather rows specified by `indices` into a newly allocated packed `Matrix`.
+///
+/// Validates every index before allocating so invalid input fails cleanly with zero wasted work.
+pub fn MatView.take_rows(v: MatView, indices: [u64]) -> Matrix fails { Error } {
+    let out_rows = indices.len()
+    let total = checked_size(out_rows, v.cols)?
+    for idx in indices {
+        if idx >= v.rows {
+            fail .IndexOutOfBounds { index: idx, len: v.rows }
+        }
+    }
     let out = Vec.filled<f64>(total, 0.0)
     if v.cols > 0u64 {
         for out_r in 0u64..out_rows {
