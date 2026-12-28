@@ -1,0 +1,15 @@
+# Local scratchpads, prototypes, & temporary data (never commit)
+.agent/
+.proto/
+bench/tmp/
+tmp/
+
+# Build & Python artifacts
+target/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.blood/
+*.egg-info/
+.pytest_cache/

@@ -1,0 +1,10 @@
+namespace blearn
+
+/// Library version string matching `blearn/package.blood`.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+test "blearn scaffold version" {
+    assert version() == "0.1.0"
+}
