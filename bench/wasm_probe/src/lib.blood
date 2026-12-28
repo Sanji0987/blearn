@@ -21,10 +21,30 @@ priv fn col_mean_var_sum_inner(data: [f64], rows: u64, cols: u64) -> f64 fails {
     sum_weighted_f64(mu) + sum_weighted_f64(vr)
 }
 
-priv fn csv_parse_sum_inner(bytes: [u8]) -> f64 fails { blearn.core.Error } {
+/// Streaming SHA-256 digest (first 8 little-endian bytes as `u64`) over EVERY `f64` element.
+priv fn sha256_f64_u64(xs: [f64]) -> u64 {
+    let h = std.crypto.Sha256.new()
+    let buf: [u8; 4096] = [0u8; 4096]
+    let pos: u64 = 0u64
+    for v in xs {
+        let bits = if v == 0.0 { 0u64 } else { v.to_bits() }
+        std.bytes.store_u64_le_slice(mut buf, pos, bits)
+        pos += 8u64
+        if pos == 4096u64 {
+            h.update(buf)
+            pos = 0u64
+        }
+    }
+    if pos > 0u64 {
+        h.update(buf[0u64..pos])
+    }
+    let dig = h.finish()
+    std.bytes.load_u64_le(dig, 0u64)
+}
+
+priv fn csv_parse_sha256_inner(bytes: [u8]) -> u64 fails { blearn.core.Error } {
     let tbl = blearn.core.parse_csv_bytes(bytes, blearn.core.CsvOptions {})?
-    let take = if tbl.data.data.len() < 2000u64 { tbl.data.data.len() } else { 2000u64 }
-    sum_weighted_f64(tbl.data.data[0u64..take])
+    sha256_f64_u64(tbl.data.data)
 }
 
 @overflow(wrap)
@@ -33,11 +53,35 @@ priv fn fnv_u64(h: u64, v: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn group_kfold_hash_inner(groups: [i64], n_splits: u64) -> u64 fails { blearn.core.Error } {
+priv fn group_kfold_assign_hash_inner(groups: [i64], n_splits: u64) -> u64 fails { blearn.core.Error } {
     let a = blearn.split.GroupKFold { n_splits }.assign(groups)?
     let h: u64 = 0xcbf29ce484222325u64
     h = fnv_u64(h, a.n_splits)
     for f in a.fold_of {
+        h = fnv_u64(h, f.to_u64())
+    }
+    h
+}
+
+/// Full GroupKFold.split materialization (all train & val index vectors — exact workload parity
+/// with `list(sklearn.model_selection.GroupKFold(n_splits).split(...))`).
+@overflow(wrap)
+priv fn group_kfold_split_hash_inner(groups: [i64], n_splits: u64) -> u64 fails { blearn.core.Error } {
+    let folds = blearn.split.GroupKFold { n_splits }.split(groups)?
+    let n = groups.len()
+    let fold_of = Vec.filled<u32>(n, 0u32)
+    let sink: u64 = 0u64
+    for f in 0u64..folds.len() {
+        sink += folds[f].train.len()
+        let fu = f.to_u32()
+        for idx in folds[f].val {
+            fold_of[idx] = fu
+        }
+    }
+    let _ = sink.black_box()
+    let h: u64 = 0xcbf29ce484222325u64
+    h = fnv_u64(h, folds.len())
+    for f in fold_of {
         h = fnv_u64(h, f.to_u64())
     }
     h
@@ -74,14 +118,43 @@ pub fn bp_col_mean_var_sum(data: [f64], rows: u32, cols: u32) -> f64 {
     col_mean_var_sum_inner(data, rows.to_u64(), cols.to_u64()) ?? std.f64.NAN
 }
 
-@export("bp_csv_parse_sum")
-pub fn bp_csv_parse_sum(bytes: [u8]) -> f64 {
-    csv_parse_sum_inner(bytes) ?? std.f64.NAN
+priv fn csv_parse_timing_inner(bytes: [u8]) -> f64 fails { blearn.core.Error } {
+    let tbl = blearn.core.parse_csv_bytes(bytes, blearn.core.CsvOptions {})?
+    tbl.data.data[0u64]
 }
 
-@export("bp_group_kfold_hash")
-pub fn bp_group_kfold_hash(groups: [i64], n_splits: u32) -> u64 {
-    group_kfold_hash_inner(groups, n_splits.to_u64()) ?? std.u64.MAX
+priv fn group_kfold_split_timing_inner(groups: [i64], n_splits: u64) -> u64 fails { blearn.core.Error } {
+    let folds = blearn.split.GroupKFold { n_splits }.split(groups)?
+    let total: u64 = 0u64
+    for f in folds {
+        total += f.train.len() + f.val.len()
+    }
+    total
+}
+
+@export("bp_csv_parse_sha256")
+pub fn bp_csv_parse_sha256(bytes: [u8]) -> u64 {
+    csv_parse_sha256_inner(bytes) ?? std.u64.MAX
+}
+
+@export("bp_csv_parse_timing")
+pub fn bp_csv_parse_timing(bytes: [u8]) -> f64 {
+    csv_parse_timing_inner(bytes) ?? std.f64.NAN
+}
+
+@export("bp_group_kfold_assign_hash")
+pub fn bp_group_kfold_assign_hash(groups: [i64], n_splits: u32) -> u64 {
+    group_kfold_assign_hash_inner(groups, n_splits.to_u64()) ?? std.u64.MAX
+}
+
+@export("bp_group_kfold_split_hash")
+pub fn bp_group_kfold_split_hash(groups: [i64], n_splits: u32) -> u64 {
+    group_kfold_split_hash_inner(groups, n_splits.to_u64()) ?? std.u64.MAX
+}
+
+@export("bp_group_kfold_split_timing")
+pub fn bp_group_kfold_split_timing(groups: [i64], n_splits: u32) -> u64 {
+    group_kfold_split_timing_inner(groups, n_splits.to_u64()) ?? std.u64.MAX
 }
 
 @export("bp_blas_ddot")
@@ -141,8 +214,11 @@ pub fn root(flag: u32) -> u32 {
         let _ = bp_spearmanr(f2, f2)
         let _ = bp_roc_auc(i2, f2)
         let _ = bp_col_mean_var_sum(f2, 1u32, 2u32)
-        let _ = bp_csv_parse_sum(csv_b)
-        let _ = bp_group_kfold_hash(i2, 2u32)
+        let _ = bp_csv_parse_sha256(csv_b)
+        let _ = bp_csv_parse_timing(csv_b)
+        let _ = bp_group_kfold_assign_hash(i2, 2u32)
+        let _ = bp_group_kfold_split_hash(i2, 2u32)
+        let _ = bp_group_kfold_split_timing(i2, 2u32)
         let _ = bp_blas_ddot(f2, f2)
         let _ = bp_dot_simd_mul_add(f2, f2)
         let _ = bp_dot_simd_fma(f2, f2)

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Empirical WASM feasibility probe: verifies zero host imports, binary size (raw + gzip),
-// init latency, native-vs-WASM equivalence, 100k compute throughput, JS<->WASM copy overhead,
-// simd128 mul+add vs software-lowered fma micro-probe, and repeated-call memory stability.
+// init latency, bit-for-bit native-vs-WASM equivalence (including full-output SHA-256),
+// apples-to-apples GroupKFold.split vs assign timing, JS<->WASM copy overhead,
+// simd128 mul+add vs fma speed & catastrophic-cancellation demonstration, and memory stability.
 
 import { readFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -33,7 +34,7 @@ const e = inst.exports;
 if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
 
 const u64 = (v) => BigInt.asUintN(64, BigInt(v));
-const approx = (a, b, tol = 1e-10) => Math.abs(a - b) <= tol + tol * Math.abs(b);
+const approx = (a, b, tol = 1e-10) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol + tol * Math.abs(b);
 
 function allocCopy(typedArr, align = 8) {
   const nBytes = typedArr.byteLength;
@@ -83,6 +84,25 @@ function checkScalar(name, got, want, tol = 1e-10) {
   freeBuf(bx); freeBuf(by);
 }
 
+// 1b. Empirical FMA vs mul+add catastrophic cancellation demonstration:
+// Dot([1e8, 1e8 + 1, 0, 0], [-1e8, 1e8 - 1, 0, 0]) == -1e16 + (1e16 - 1) == -1 exactly.
+// Under separate mul+add, fl((1e8+1)*(1e8-1)) rounds to 1e16 (ULP=2), cancelling to 0!
+let cancelDemo;
+{
+  const cx = allocCopy(new Float64Array([1e8, 1e8 + 1.0, 0.0, 0.0]));
+  const cy = allocCopy(new Float64Array([-1e8, 1e8 - 1.0, 0.0, 0.0]));
+  // Note: lane-wise accumulation in f64x4 puts index 0 and index 1 in separate lanes before reduce_add;
+  // put canceling terms in the SAME SIMD lane (indices 0 and 4) to expose intra-lane FMA vs mul+add!
+  freeBuf(cx); freeBuf(cy);
+  const cx8 = allocCopy(new Float64Array([1e8, 0.0, 0.0, 0.0, 1e8 + 1.0, 0.0, 0.0, 0.0]));
+  const cy8 = allocCopy(new Float64Array([-1e8, 0.0, 0.0, 0.0, 1e8 - 1.0, 0.0, 0.0, 0.0]));
+  const exactFma = e.bp_dot_simd_fma(cx8.ptr, cx8.len, cy8.ptr, cy8.len);
+  const naiveMulAdd = e.bp_dot_simd_mul_add(cx8.ptr, cx8.len, cy8.ptr, cy8.len);
+  freeBuf(cx8); freeBuf(cy8);
+  cancelDemo = { exact: -1.0, fma: exactFma, mul_add: naiveMulAdd };
+  if (exactFma !== -1.0) throw new Error(`Expected FMA cancellation probe == -1.0, got ${exactFma}`);
+}
+
 // 2. Shared 100k dataset throughput, copy overhead, SIMD FMA micro-probe & native equivalence
 function loadF64(name) {
   const b = readFileSync(resolve(dataDir, name));
@@ -125,8 +145,9 @@ const r2Val = e.bp_r2_score(yRegT.ptr, yRegT.len, yRegP.ptr, yRegP.len);
 const rocVal = e.bp_roc_auc(yBin.ptr, yBin.len, sBin.ptr, sBin.len);
 const pearVal = e.bp_pearsonr(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len);
 const spearVal = e.bp_spearmanr(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len);
-const gkfHash = u64(e.bp_group_kfold_hash(gBal.ptr, gBal.len, 5));
-const csvCheck = e.bp_csv_parse_sum(csvBuf.ptr, csvBuf.len);
+const gkfAssignHash = u64(e.bp_group_kfold_assign_hash(gBal.ptr, gBal.len, 5));
+const gkfSplitHash = u64(e.bp_group_kfold_split_hash(gBal.ptr, gBal.len, 5));
+const csvSha256 = u64(e.bp_csv_parse_sha256(csvBuf.ptr, csvBuf.len));
 const cmvCheck = e.bp_col_mean_var_sum(xMat.ptr, xMat.len, 100000, 40);
 const dotMulAddVal = e.bp_dot_simd_mul_add(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len);
 const dotFmaVal = e.bp_dot_simd_fma(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len);
@@ -138,8 +159,9 @@ const timings = {
   col_means_and_vars_100kx40_ms: timeMed(() => e.bp_col_mean_var_sum(xMat.ptr, xMat.len, 100000, 40), 1, 5),
   roc_auc_100k_ms: timeMed(() => e.bp_roc_auc(yBin.ptr, yBin.len, sBin.ptr, sBin.len)),
   spearmanr_100k_ms: timeMed(() => e.bp_spearmanr(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len)),
-  group_kfold5_100k_ms: timeMed(() => e.bp_group_kfold_hash(gBal.ptr, gBal.len, 5)),
-  parse_csv_100kx10_ms: timeMed(() => e.bp_csv_parse_sum(csvBuf.ptr, csvBuf.len), 1, 5),
+  group_kfold5_assign_only_100k_ms: timeMed(() => e.bp_group_kfold_assign_hash(gBal.ptr, gBal.len, 5)),
+  group_kfold5_full_split_100k_ms: timeMed(() => e.bp_group_kfold_split_timing(gBal.ptr, gBal.len, 5)),
+  parse_csv_100kx10_ms: timeMed(() => e.bp_csv_parse_timing(csvBuf.ptr, csvBuf.len), 1, 5),
   micro_dot_simd_mul_add_100k_ms: timeMed(() => e.bp_dot_simd_mul_add(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len)),
   micro_dot_simd_fma_100k_ms: timeMed(() => e.bp_dot_simd_fma(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len)),
   transfer_alloc_copy_free_800kb_ms: timeMed(() => { const b = allocCopy(xCorrArr); freeBuf(b); }),
@@ -168,7 +190,7 @@ if (nativeBins.every((p) => existsSync(p))) {
   const natS = {};
   const natH = {};
   for (const binPath of nativeBins) {
-    const rawJson = execFileSync(binPath, [dataDir], { encoding: 'utf8' });
+    const rawJson = execFileSync(binPath, [], { cwd: ROOT, encoding: 'utf8' });
     const parsed = JSON.parse(rawJson);
     for (const s of parsed.verify_scalars) natS[s.name] = s.value;
     // Extract exact 64-bit unsigned integer hashes before JS Number truncation (>2^53).
@@ -181,10 +203,12 @@ if (nativeBins.every((p) => existsSync(p))) {
     ['roc_normal', rocVal, natS.roc_normal],
     ['pearson_normal', pearVal, natS.pearson_normal],
     ['spearman_normal', spearVal, natS.spearman_normal],
-    ['csv_plain_check', csvCheck, natS.csv_plain_check],
     ['cmv_mean_var_check', cmvCheck, natS.cmv_mean_sum + natS.cmv_var_sum],
   ];
   for (const [k, wv, nv] of pairs) {
+    if (!Number.isFinite(wv) || !Number.isFinite(nv)) {
+      throw new Error(`Non-finite native-vs-WASM mismatch on ${k}: native=${nv}, wasm=${wv}`);
+    }
     const absDiff = Math.abs(wv - nv);
     const relDiff = absDiff / Math.max(1.0, Math.abs(nv));
     if (relDiff > 1e-12) {
@@ -192,10 +216,18 @@ if (nativeBins.every((p) => existsSync(p))) {
     }
     nativeCheck[k] = { abs_diff: absDiff, rel_diff: relDiff };
   }
-  if (gkfHash.toString() !== natH.group5_bal_hash) {
-    throw new Error(`Native-vs-WASM hash mismatch on group5_bal_hash: native=${natH.group5_bal_hash}, wasm=${gkfHash}`);
+  if (gkfAssignHash.toString() !== natH.group5_bal_hash) {
+    throw new Error(`Native-vs-WASM hash mismatch on group5_bal_assign: native=${natH.group5_bal_hash}, wasm=${gkfAssignHash}`);
   }
-  nativeCheck.group5_bal_hash = 'EXACT_MATCH';
+  if (gkfSplitHash.toString() !== natH.group5_bal_hash) {
+    throw new Error(`Native-vs-WASM hash mismatch on group5_bal_split: native=${natH.group5_bal_hash}, wasm=${gkfSplitHash}`);
+  }
+  if (csvSha256.toString() !== natH.csv_plain_sha256) {
+    throw new Error(`Native-vs-WASM SHA-256 mismatch on csv_plain_100kx10: native=${natH.csv_plain_sha256}, wasm=${csvSha256}`);
+  }
+  nativeCheck.group5_bal_assign_hash = 'EXACT_MATCH';
+  nativeCheck.group5_bal_split_hash = 'EXACT_MATCH';
+  nativeCheck.csv_plain_full_sha256 = 'EXACT_MATCH';
 }
 
 console.log(JSON.stringify({
@@ -208,6 +240,7 @@ console.log(JSON.stringify({
   instantiate_ms: Number(instMs.toFixed(2)),
   linear_mem_before_leak_mb: Number((memBeforeLeak / (1024 * 1024)).toFixed(2)),
   linear_mem_after_100_cycles_mb: Number((memAfterLeak / (1024 * 1024)).toFixed(2)),
+  fma_cancellation_probe: cancelDemo,
   native_vs_wasm_equivalence: nativeCheck,
   timings,
 }, null, 2));
