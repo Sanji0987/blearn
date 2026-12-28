@@ -1,0 +1,145 @@
+namespace blearn.metrics
+
+priv const CORR_SAFE_SQ_LO: f64 = 1e-200
+priv const CORR_SAFE_SQ_HI: f64 = 1e200
+
+/// Overflow- and underflow-safe Pearson correlation via L-infinity deviation scaling.
+///
+/// Mirrors `scipy.stats.pearsonr`'s max-deviation normalization while also pre-scaling inputs
+/// above `1e307` so `x[i] - mean` cannot overflow for any finite `f64` array, and dividing
+/// directly by `xmax`/`ymax` so subnormals down to `f64::MIN_POSITIVE * eps` do not overflow.
+priv fn pearson_scaled_safe(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error } {
+    blearn.core.check_finite_slice(x)?
+    blearn.core.check_finite_slice(y)?
+
+    let n = x.len()
+    let n_f = n.to_f64()
+    let inv_n = 1.0 / n_f
+    let pre_x = if blearn.core.max_abs_slice(x) > 1e307 { 0.25 } else { 1.0 }
+    let pre_y = if blearn.core.max_abs_slice(y) > 1e307 { 0.25 } else { 1.0 }
+
+    let mx = 0.0
+    let my = 0.0
+    for i in 0u64..n {
+        mx += (x[i] * pre_x) * inv_n
+        my += (y[i] * pre_y) * inv_n
+    }
+
+    let xmax = 0.0
+    let ymax = 0.0
+    for i in 0u64..n {
+        let dx = (x[i] * pre_x - mx).abs()
+        let dy = (y[i] * pre_y - my).abs()
+        if dx > xmax { xmax = dx }
+        if dy > ymax { ymax = dy }
+    }
+    if xmax == 0.0 || ymax == 0.0 {
+        fail .BadOption
+    }
+
+    let sum_xx = 0.0
+    let sum_yy = 0.0
+    let sum_xy = 0.0
+    let sum_dx = 0.0
+    let sum_dy = 0.0
+    for i in 0u64..n {
+        let ux = (x[i] * pre_x - mx) / xmax
+        let uy = (y[i] * pre_y - my) / ymax
+        sum_dx += ux
+        sum_dy += uy
+        sum_xx = std.f64.fma(ux, ux, sum_xx)
+        sum_yy = std.f64.fma(uy, uy, sum_yy)
+        sum_xy = std.f64.fma(ux, uy, sum_xy)
+    }
+
+    let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
+    let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
+    let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
+    if s_xx <= 0.0 || s_yy <= 0.0 {
+        fail .BadOption
+    }
+    (s_xy / (s_xx.sqrt() * s_yy.sqrt())).clamp(-1.0, 1.0)
+}
+
+/// Centered two-pass SIMD Pearson correlation given precomputed means `(mx, my)`.
+priv fn pearson_centered_simd(x: [f64], mx: f64, y: [f64], my: f64) -> f64 fails { blearn.core.Error } {
+    let n = x.len()
+    let n_f = n.to_f64()
+    let mx_v = std.simd.f64x4.splat(mx)
+    let my_v = std.simd.f64x4.splat(my)
+    let xx_v = std.simd.f64x4.splat(0.0)
+    let yy_v = std.simd.f64x4.splat(0.0)
+    let xy_v = std.simd.f64x4.splat(0.0)
+    let dx_v = std.simd.f64x4.splat(0.0)
+    let dy_v = std.simd.f64x4.splat(0.0)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let dx = std.simd.f64x4.load_slice(x, i) - mx_v
+        let dy = std.simd.f64x4.load_slice(y, i) - my_v
+        dx_v = dx_v + dx
+        dy_v = dy_v + dy
+        xx_v = std.simd.f64x4.fma(dx, dx, xx_v)
+        yy_v = std.simd.f64x4.fma(dy, dy, yy_v)
+        xy_v = std.simd.f64x4.fma(dx, dy, xy_v)
+        i += 4u64
+    }
+
+    let sum_xx = xx_v.reduce_add()
+    let sum_yy = yy_v.reduce_add()
+    let sum_xy = xy_v.reduce_add()
+    let sum_dx = dx_v.reduce_add()
+    let sum_dy = dy_v.reduce_add()
+    while i < n {
+        let dx = x[i] - mx
+        let dy = y[i] - my
+        sum_dx += dx
+        sum_dy += dy
+        sum_xx = std.f64.fma(dx, dx, sum_xx)
+        sum_yy = std.f64.fma(dy, dy, sum_yy)
+        sum_xy = std.f64.fma(dx, dy, sum_xy)
+        i += 1u64
+    }
+
+    let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
+    let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
+    let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
+    if s_xx >= CORR_SAFE_SQ_LO && s_xx <= CORR_SAFE_SQ_HI && s_yy >= CORR_SAFE_SQ_LO && s_yy <= CORR_SAFE_SQ_HI && s_xy.is_finite() {
+        (s_xy / (s_xx.sqrt() * s_yy.sqrt())).clamp(-1.0, 1.0)
+    } else {
+        pearson_scaled_safe(x, y)?
+    }
+}
+
+/// Pearson correlation coefficient (matches `scipy.stats.pearsonr(x, y).statistic`).
+///
+/// Fails with `Error.BadOption` if either input is constant or `n < 2`.
+pub fn pearsonr(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error } {
+    let n = x.len()
+    if n != y.len() {
+        fail .Shape { expected: n, actual: y.len() }
+    }
+    if n < 2u64 {
+        fail .BadOption
+    }
+    let mx = blearn.core.mean(x)?
+    let my = blearn.core.mean(y)?
+    pearson_centered_simd(x, mx, y, my)?
+}
+
+/// Spearman rank correlation coefficient (matches `scipy.stats.spearmanr(x, y).statistic`).
+///
+/// Uses average-tie fractional ranks and fails with `Error.BadOption` on constant inputs or `n < 2`.
+pub fn spearmanr(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error } {
+    let n = x.len()
+    if n != y.len() {
+        fail .Shape { expected: n, actual: y.len() }
+    }
+    if n < 2u64 {
+        fail .BadOption
+    }
+    let rx = blearn.core.rankdata_average(x)?
+    let ry = blearn.core.rankdata_average(y)?
+    let mu = (n + 1u64).to_f64() * 0.5
+    pearson_centered_simd(rx, mu, ry, mu)?
+}

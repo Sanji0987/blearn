@@ -5,13 +5,13 @@ pub fn main() needs { std.sys.Stdio } fails { blearn.core.Error, std.sys.IoError
     let n: u64 = 100000u64
     let rng = std.rand.seeded(42u64)
 
-    let y = Vec.with_capacity<u64>(n)
-    let groups500 = Vec.with_capacity<u64>(n)
-    let groups20 = Vec.with_capacity<u64>(n)
+    let y = Vec.with_capacity<i64>(n)
+    let groups500 = Vec.with_capacity<i64>(n)
+    let groups20 = Vec.with_capacity<i64>(n)
     for _ in 0u64..n {
-        y.push(rng.below(4u64))
-        groups500.push(rng.below(500u64))
-        groups20.push(rng.below(20u64))
+        y.push(rng.below(4u64).to_i64())
+        groups500.push(rng.below(500u64).to_i64())
+        groups20.push(rng.below(20u64).to_i64())
     }
 
     let runs: u64 = 7u64

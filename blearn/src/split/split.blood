@@ -18,7 +18,7 @@ pub struct FoldAssignment {
 
 @derive(Copy)
 priv struct GroupEntry {
-    pub group_id: u64
+    pub group_id: i64
     pub raw_idx: u64
     pub count: u64
 }
@@ -132,15 +132,15 @@ pub fn KFold.assign(kf: KFold, n_samples: u64) -> FoldAssignment fails { blearn.
     FoldAssignment { fold_of: move fold_of, fold_counts: move fold_counts, n_splits: kf.n_splits }
 }
 
-/// Materialize all train/test folds for `n_samples`.
+/// Materialize all train/val folds for `n_samples`.
 pub fn KFold.split(kf: KFold, n_samples: u64) -> Vec<Fold> fails { blearn.core.Error } {
     kf.assign(n_samples)?.to_folds()?
 }
 
 /// Stratified K-Fold cross-validator (matches `sklearn.model_selection.StratifiedKFold`).
 ///
-/// Encodes classes by first-appearance order and balances every class across folds
-/// using exact round-robin allocation.
+/// Accepts arbitrary signed/unsigned integer class labels (`[i64]`), encodes classes by
+/// first-appearance order, and balances every class across folds using exact round-robin allocation.
 @derive(Copy, Eq, Show)
 pub struct StratifiedKFold {
     pub n_splits: u64 = 5u64
@@ -149,14 +149,14 @@ pub struct StratifiedKFold {
 }
 
 /// Compute compact stratified fold assignments for integer class labels `y`.
-pub fn StratifiedKFold.assign(skf: StratifiedKFold, y: [u64]) -> FoldAssignment fails { blearn.core.Error } {
+pub fn StratifiedKFold.assign(skf: StratifiedKFold, y: [i64]) -> FoldAssignment fails { blearn.core.Error } {
     let n = y.len()
     if skf.n_splits < 2u64 || n < skf.n_splits {
         fail .BadOption
     }
 
     // Encode classes by first-appearance order (matches sklearn).
-    let class_map = Map.new<u64, u64>()
+    let class_map = Map.new<i64, u64>()
     let class_counts = Vec.new<u64>()
     let encoded = Vec.with_capacity<u32>(n)
     for i in 0u64..n {
@@ -216,7 +216,6 @@ pub fn StratifiedKFold.assign(skf: StratifiedKFold, y: [u64]) -> FoldAssignment 
         folds_for_class.clear()
         folds_for_class.reserve(ck)
         for f in 0u64..skf.n_splits {
-            // Distance from rr_offset forward modulo n_splits determines whether fold f gets +1.
             let dist = if f >= rr_offset { f - rr_offset } else { f + skf.n_splits - rr_offset }
             let take = if dist < rem { base + 1u64 } else { base }
             fold_counts[f] += take
@@ -239,15 +238,15 @@ pub fn StratifiedKFold.assign(skf: StratifiedKFold, y: [u64]) -> FoldAssignment 
     FoldAssignment { fold_of: move fold_of, fold_counts: move fold_counts, n_splits: skf.n_splits }
 }
 
-/// Materialize all stratified train/test folds for integer class labels `y`.
-pub fn StratifiedKFold.split(skf: StratifiedKFold, y: [u64]) -> Vec<Fold> fails { blearn.core.Error } {
+/// Materialize all stratified train/val folds for integer class labels `y`.
+pub fn StratifiedKFold.split(skf: StratifiedKFold, y: [i64]) -> Vec<Fold> fails { blearn.core.Error } {
     skf.assign(y)?.to_folds()?
 }
 
 /// Collect unique group entries sorted ascending by `group_id` and per-sample raw group indices in O(n + G log G).
-priv fn index_groups_sorted(groups: [u64]) -> (Vec<GroupEntry>, Vec<u32>) {
+priv fn index_groups_sorted(groups: [i64]) -> (Vec<GroupEntry>, Vec<u32>) {
     let n = groups.len()
-    let gmap = Map.new<u64, u64>()
+    let gmap = Map.new<i64, u64>()
     let entries = Vec.new<GroupEntry>()
     let raw_idx_of = Vec.with_capacity<u32>(n)
 
@@ -285,8 +284,8 @@ pub struct GroupKFold {
     pub seed: u64 = 0u64
 }
 
-/// Compute compact group-leakage-free fold assignments for `groups`.
-pub fn GroupKFold.assign(gkf: GroupKFold, groups: [u64]) -> FoldAssignment fails { blearn.core.Error } {
+/// Compute compact group-leakage-free fold assignments for signed/unsigned integer `groups`.
+pub fn GroupKFold.assign(gkf: GroupKFold, groups: [i64]) -> FoldAssignment fails { blearn.core.Error } {
     let n = groups.len()
     if gkf.n_splits < 2u64 || n == 0u64 {
         fail .BadOption
@@ -364,7 +363,7 @@ pub fn GroupKFold.assign(gkf: GroupKFold, groups: [u64]) -> FoldAssignment fails
 }
 
 /// Materialize all non-overlapping group folds for `groups`.
-pub fn GroupKFold.split(gkf: GroupKFold, groups: [u64]) -> Vec<Fold> fails { blearn.core.Error } {
+pub fn GroupKFold.split(gkf: GroupKFold, groups: [i64]) -> Vec<Fold> fails { blearn.core.Error } {
     gkf.assign(groups)?.to_folds()?
 }
 
@@ -374,8 +373,8 @@ pub fn GroupKFold.split(gkf: GroupKFold, groups: [u64]) -> Vec<Fold> fails { ble
 @derive(Copy, Eq, Show)
 pub struct LeaveOneGroupOut {}
 
-/// Compute compact Leave-One-Group-Out fold assignments for `groups`.
-pub fn LeaveOneGroupOut.assign(_logo: LeaveOneGroupOut, groups: [u64]) -> FoldAssignment fails { blearn.core.Error } {
+/// Compute compact Leave-One-Group-Out fold assignments for signed/unsigned integer `groups`.
+pub fn LeaveOneGroupOut.assign(_logo: LeaveOneGroupOut, groups: [i64]) -> FoldAssignment fails { blearn.core.Error } {
     let n = groups.len()
     if n == 0u64 {
         fail .BadOption
@@ -402,6 +401,6 @@ pub fn LeaveOneGroupOut.assign(_logo: LeaveOneGroupOut, groups: [u64]) -> FoldAs
 }
 
 /// Materialize all Leave-One-Group-Out folds for `groups`.
-pub fn LeaveOneGroupOut.split(logo: LeaveOneGroupOut, groups: [u64]) -> Vec<Fold> fails { blearn.core.Error } {
+pub fn LeaveOneGroupOut.split(logo: LeaveOneGroupOut, groups: [i64]) -> Vec<Fold> fails { blearn.core.Error } {
     logo.assign(groups)?.to_folds()?
 }

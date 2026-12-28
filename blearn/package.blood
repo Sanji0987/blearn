@@ -1,9 +1,12 @@
 /// `blearn`: pure-CPU, zero-`unsafe` `scikit-learn`-compatible machine learning library in Blood.
+///
+/// Declares `caps: []` so the entire library compiles cleanly to both native binaries and
+/// freestanding WebAssembly (`wasm32-unknown-unknown`) with zero host imports.
 Package {
     name: "blearn"
     version: "0.1.0"
     src: "src"
-    caps: [.Scheduler]
+    caps: []
     test_caps: [.Fs, .Scheduler, .Stdio]
     deps: [Dep { name: "blas", source: .Blood }, Dep { name: "csv", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]

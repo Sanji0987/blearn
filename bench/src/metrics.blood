@@ -7,13 +7,13 @@ pub fn main() needs { std.sys.Stdio } fails { blearn.core.Error, std.sys.IoError
 
     let y_true = Vec.with_capacity<f64>(n)
     let y_pred = Vec.with_capacity<f64>(n)
-    let y_bin = Vec.with_capacity<u64>(n)
+    let y_bin = Vec.with_capacity<i64>(n)
     let y_score = Vec.with_capacity<f64>(n)
     for _ in 0u64..n {
         let yt = rng.normal()
         y_true.push(yt)
         y_pred.push(yt + 0.25 * rng.normal())
-        let lbl = rng.below(2u64)
+        let lbl = rng.below(2u64).to_i64()
         y_bin.push(lbl)
         y_score.push(lbl.to_f64() * 0.7 + rng.normal())
     }

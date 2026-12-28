@@ -1,0 +1,499 @@
+namespace blearn.metrics
+
+@derive(Copy)
+priv struct ScoreLabel {
+    pub score: f64
+    pub label: u8
+}
+
+@derive(Copy)
+priv struct WeightedScoreLabel {
+    pub score: f64
+    pub weight: f64
+    pub label: u8
+}
+
+/// ROC curve coordinates (`fpr`, `tpr`, and descending `thresholds` starting at `+Inf`).
+///
+/// Mirrors `sklearn.metrics.roc_curve` and serves both partial ROC AUC calculation and
+/// browser-native interactive ROC visualization without duplicating logic in JavaScript.
+pub struct RocCurve {
+    pub fpr: Vec<f64>
+    pub tpr: Vec<f64>
+    pub thresholds: Vec<f64>
+}
+
+/// Multiclass ROC AUC decomposition strategy (`sklearn.metrics.roc_auc_score` `multi_class`).
+@derive(Copy, Eq, Show)
+pub enum MultiClassMode {
+    /// One-vs-Rest (`"ovr"`).
+    Ovr
+    /// One-vs-One Hand & Till 2001 (`"ovo"`).
+    Ovo
+}
+
+/// Averaging strategy across classes for multiclass ROC AUC.
+@derive(Copy, Eq, Show)
+pub enum Average {
+    Macro
+    Weighted
+    Micro
+}
+
+/// Extract the exact 2 distinct binary labels `(neg_label, pos_label)` with `neg_label < pos_label`.
+priv fn find_binary_labels(y_true: [i64]) -> (i64, i64) fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n < 2u64 {
+        fail .BadOption
+    }
+    let first = y_true[0u64]
+    let has_second = false
+    let second: i64 = 0i64
+    for i in 1u64..n {
+        let lbl = y_true[i]
+        if lbl != first {
+            if !has_second {
+                second = lbl
+                has_second = true
+            } else if lbl != second {
+                // More than 2 distinct labels -> not binary.
+                fail .BadOption
+            }
+        }
+    }
+    if !has_second {
+        fail .BadOption
+    }
+    if first < second { (first, second) } else { (second, first) }
+}
+
+/// Binary Area Under the ROC Curve (matches `sklearn.metrics.roc_auc_score`).
+///
+/// Supports arbitrary valid binary integer labels (e.g., `[0, 1]`, `[-1, 1]`, `[2, 4]`),
+/// treating the greater label as positive. Fails `Error.BadOption` if fewer or more than
+/// two distinct labels are present.
+pub fn roc_auc_score(y_true: [i64], y_score: [f64]) -> f64 fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n != y_score.len() {
+        fail .Shape { expected: n, actual: y_score.len() }
+    }
+    let (_, pos_label) = find_binary_labels(y_true)?
+
+    let pairs = Vec.with_capacity<ScoreLabel>(n)
+    let n_pos: u64 = 0u64
+    let n_neg: u64 = 0u64
+    for i in 0u64..n {
+        let s = y_score[i]
+        if !s.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        if y_true[i] == pos_label {
+            n_pos += 1u64
+            pairs.push(ScoreLabel { score: s, label: 1u8 })
+        } else {
+            n_neg += 1u64
+            pairs.push(ScoreLabel { score: s, label: 0u8 })
+        }
+    }
+
+    pairs.sort_unstable_by { a, b =>
+        if a.score < b.score {
+            .Less
+        } else if a.score > b.score {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let neg_below = 0.0
+    let concordant = 0.0
+    let start: u64 = 0u64
+    while start < n {
+        let s = pairs[start].score
+        let end = start
+        let pos_g: u64 = 0u64
+        let neg_g: u64 = 0u64
+        while end < n && pairs[end].score == s {
+            if pairs[end].label == 1u8 {
+                pos_g += 1u64
+            } else {
+                neg_g += 1u64
+            }
+            end += 1u64
+        }
+        let pf = pos_g.to_f64()
+        let nf = neg_g.to_f64()
+        concordant += pf * (neg_below + 0.5 * nf)
+        neg_below += nf
+        start = end
+    }
+
+    concordant / (n_pos.to_f64() * n_neg.to_f64())
+}
+
+/// Sample-weighted binary ROC AUC matching `sklearn.metrics.roc_auc_score(..., sample_weight=...)`.
+///
+/// Drops zero-weight samples before ranking and rejects negative weights, non-finite weights,
+/// or inputs where either positive or negative effective weight is zero.
+pub fn roc_auc_score_weighted(
+    y_true: [i64],
+    y_score: [f64],
+    sample_weight: [f64],
+) -> f64 fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n != y_score.len() {
+        fail .Shape { expected: n, actual: y_score.len() }
+    }
+    let (_, pos_label) = find_binary_labels(y_true)?
+    let _ = validate_sample_weight(sample_weight, n)?
+
+    let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
+    let total_pos_w = 0.0
+    let total_neg_w = 0.0
+    for i in 0u64..n {
+        let s = y_score[i]
+        if !s.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        let w = sample_weight[i]
+        if w > 0.0 {
+            if y_true[i] == pos_label {
+                total_pos_w += w
+                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 1u8 })
+            } else {
+                total_neg_w += w
+                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 0u8 })
+            }
+        }
+    }
+    if total_pos_w <= 0.0 || total_neg_w <= 0.0 {
+        fail .BadOption
+    }
+
+    pairs.sort_unstable_by { a, b =>
+        if a.score < b.score {
+            .Less
+        } else if a.score > b.score {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let m = pairs.len()
+    let neg_below = 0.0
+    let concordant = 0.0
+    let start: u64 = 0u64
+    while start < m {
+        let s = pairs[start].score
+        let end = start
+        let pos_w = 0.0
+        let neg_w = 0.0
+        while end < m && pairs[end].score == s {
+            if pairs[end].label == 1u8 {
+                pos_w += pairs[end].weight
+            } else {
+                neg_w += pairs[end].weight
+            }
+            end += 1u64
+        }
+        concordant += pos_w * (neg_below + 0.5 * neg_w)
+        neg_below += neg_w
+        start = end
+    }
+
+    concordant / (total_pos_w * total_neg_w)
+}
+
+/// Compute the binary ROC curve (`fpr`, `tpr`, `thresholds`) matching `sklearn.metrics.roc_curve`
+/// (`drop_intermediate=False`, arbitrary binary labels with greater label treated as positive).
+pub fn roc_curve(
+    y_true: [i64],
+    y_score: [f64],
+    sample_weight: Option<[f64]>,
+) -> RocCurve fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n != y_score.len() {
+        fail .Shape { expected: n, actual: y_score.len() }
+    }
+    let (_, pos_label) = find_binary_labels(y_true)?
+    if sample_weight is .Some(sw) {
+        let _ = validate_sample_weight(sw, n)?
+    }
+
+    let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
+    let total_pos = 0.0
+    let total_neg = 0.0
+    for i in 0u64..n {
+        let s = y_score[i]
+        if !s.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        let w = match sample_weight {
+            .None => 1.0
+            .Some(sw) => sw[i]
+        }
+        if w > 0.0 {
+            if y_true[i] == pos_label {
+                total_pos += w
+                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 1u8 })
+            } else {
+                total_neg += w
+                pairs.push(WeightedScoreLabel { score: s, weight: w, label: 0u8 })
+            }
+        }
+    }
+    if total_pos <= 0.0 || total_neg <= 0.0 {
+        fail .BadOption
+    }
+
+    // Sort descending by score so cumulative sums trace thresholds from +Inf down to min(score).
+    pairs.sort_unstable_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let fpr = Vec.new<f64>()
+    let tpr = Vec.new<f64>()
+    let thresholds = Vec.new<f64>()
+    fpr.push(0.0)
+    tpr.push(0.0)
+    thresholds.push(std.f64.INFINITY)
+
+    let m = pairs.len()
+    let cum_tp = 0.0
+    let cum_fp = 0.0
+    let start: u64 = 0u64
+    while start < m {
+        let s = pairs[start].score
+        let end = start
+        while end < m && pairs[end].score == s {
+            if pairs[end].label == 1u8 {
+                cum_tp += pairs[end].weight
+            } else {
+                cum_fp += pairs[end].weight
+            }
+            end += 1u64
+        }
+        fpr.push(cum_fp / total_neg)
+        tpr.push(cum_tp / total_pos)
+        thresholds.push(s)
+        start = end
+    }
+
+    RocCurve { fpr: move fpr, tpr: move tpr, thresholds: move thresholds }
+}
+
+/// Trapezoidal area under a monotone curve `(x, y)`.
+priv fn trapezoid_auc(x: [f64], y: [f64]) -> f64 {
+    let area = 0.0
+    for i in 1u64..x.len() {
+        area += (x[i] - x[i - 1u64]) * 0.5 * (y[i] + y[i - 1u64])
+    }
+    area
+}
+
+/// Partial binary ROC AUC up to `max_fpr in (0.0, 1.0]` with McClish standardization
+/// (matches `sklearn.metrics.roc_auc_score(..., max_fpr=...)`).
+pub fn roc_auc_score_partial(
+    y_true: [i64],
+    y_score: [f64],
+    max_fpr: f64,
+    sample_weight: Option<[f64]>,
+) -> f64 fails { blearn.core.Error } {
+    if !max_fpr.is_finite() || max_fpr <= 0.0 || max_fpr > 1.0 {
+        fail .BadOption
+    }
+    if max_fpr == 1.0 {
+        return match sample_weight {
+            .None => roc_auc_score(y_true, y_score)?
+            .Some(sw) => roc_auc_score_weighted(y_true, y_score, sw)?
+        }
+    }
+
+    let curve = roc_curve(y_true, y_score, sample_weight)?
+    let n = curve.fpr.len()
+    // First index where fpr[stop] > max_fpr (equivalent to np.searchsorted(fpr, max_fpr, side="right")).
+    let stop: u64 = 0u64
+    while stop < n && curve.fpr[stop] <= max_fpr {
+        stop += 1u64
+    }
+
+    let partial_auc = if stop >= n {
+        trapezoid_auc(curve.fpr, curve.tpr)
+    } else {
+        let x0 = curve.fpr[stop - 1u64]
+        let x1 = curve.fpr[stop]
+        let y0 = curve.tpr[stop - 1u64]
+        let y1 = curve.tpr[stop]
+        let interp_tpr = if x1 == x0 { y0 } else { y0 + ((max_fpr - x0) / (x1 - x0)) * (y1 - y0) }
+        let base = trapezoid_auc(curve.fpr[0u64..stop], curve.tpr[0u64..stop])
+        base + (max_fpr - x0) * 0.5 * (y0 + interp_tpr)
+    }
+
+    // McClish correction: maps random (0.5 * max_fpr^2) -> 0.5 and perfect (max_fpr) -> 1.0.
+    let min_area = 0.5 * max_fpr * max_fpr
+    let max_area = max_fpr
+    0.5 * (1.0 + (partial_auc - min_area) / (max_area - min_area))
+}
+
+/// Multiclass ROC AUC supporting One-vs-Rest (`Ovr`) and One-vs-One (`Ovo`, Hand & Till 2001)
+/// across `Macro`, `Weighted`, and `Micro` (`Ovr` only) averaging.
+///
+/// Columns of `y_score` (`n_samples × n_classes`) must correspond to the unique classes of `y_true`
+/// sorted in ascending order (matching `sklearn.metrics.roc_auc_score`).
+pub fn roc_auc_score_multiclass(
+    y_true: [i64],
+    y_score: blearn.core.MatView,
+    mode: MultiClassMode,
+    average: Average,
+    sample_weight: Option<[f64]>,
+) -> f64 fails { blearn.core.Error } {
+    blearn.core.check_matrix(y_score)?
+    let n = y_true.len()
+    if n != y_score.rows {
+        fail .Shape { expected: n, actual: y_score.rows }
+    }
+    if sample_weight is .Some(sw) {
+        let _ = validate_sample_weight(sw, n)?
+    }
+
+    // Collect sorted unique classes.
+    let seen = Set.new<i64>()
+    let classes = Vec.new<i64>()
+    for lbl in y_true {
+        if seen.insert(lbl) {
+            classes.push(lbl)
+        }
+    }
+    std.slice.sort_i64(mut classes)
+    let k = classes.len()
+    if k < 2u64 {
+        fail .BadOption
+    }
+    if y_score.cols != k {
+        fail .Shape { expected: k, actual: y_score.cols }
+    }
+
+    match mode {
+        .Ovo => {
+            if average is .Micro {
+                fail .BadOption
+            }
+            if sample_weight is .Some(_) {
+                // Matches sklearn: sample_weight is not supported for multiclass OvO ROC AUC.
+                fail .BadOption
+            }
+            let total_w = 0.0
+            let weighted_sum = 0.0
+            let a_true = Vec.new<i64>()
+            let b_true = Vec.new<i64>()
+            let a_scores = Vec.new<f64>()
+            let b_scores = Vec.new<f64>()
+
+            for a in 0u64..k {
+                let ca = classes[a]
+                for b in (a + 1u64)..k {
+                    let cb = classes[b]
+                    a_true.clear()
+                    b_true.clear()
+                    a_scores.clear()
+                    b_scores.clear()
+                    for i in 0u64..n {
+                        let yi = y_true[i]
+                        if yi == ca {
+                            a_true.push(1i64)
+                            b_true.push(0i64)
+                            a_scores.push(y_score.data[i * y_score.ld + a])
+                            b_scores.push(y_score.data[i * y_score.ld + b])
+                        } else if yi == cb {
+                            a_true.push(0i64)
+                            b_true.push(1i64)
+                            a_scores.push(y_score.data[i * y_score.ld + a])
+                            b_scores.push(y_score.data[i * y_score.ld + b])
+                        }
+                    }
+                    let s_ab = roc_auc_score(a_true, a_scores)?
+                    let s_ba = roc_auc_score(b_true, b_scores)?
+                    let pair_auc = 0.5 * (s_ab + s_ba)
+                    let pw = match average {
+                        .Macro => 1.0
+                        .Weighted => a_true.len().to_f64() / n.to_f64()
+                        .Micro => 1.0
+                    }
+                    weighted_sum += pw * pair_auc
+                    total_w += pw
+                }
+            }
+            weighted_sum / total_w
+        }
+        .Ovr => {
+            if average is .Micro {
+                let flat_y = Vec.with_capacity<i64>(n * k)
+                let flat_s = Vec.with_capacity<f64>(n * k)
+                for i in 0u64..n {
+                    let yi = y_true[i]
+                    let row_off = i * y_score.ld
+                    for c in 0u64..k {
+                        flat_y.push(if yi == classes[c] { 1i64 } else { 0i64 })
+                        flat_s.push(y_score.data[row_off + c])
+                    }
+                }
+                return match sample_weight {
+                    .None => roc_auc_score(flat_y, flat_s)?
+                    .Some(sw) => {
+                        let flat_w = Vec.with_capacity<f64>(n * k)
+                        for i in 0u64..n {
+                            let wi = sw[i]
+                            for _ in 0u64..k {
+                                flat_w.push(wi)
+                            }
+                        }
+                        roc_auc_score_weighted(flat_y, flat_s, flat_w)?
+                    }
+                }
+            }
+
+            let y_bin = Vec.filled<i64>(n, 0i64)
+            let s_col = Vec.filled<f64>(n, 0.0)
+            let total_w = 0.0
+            let weighted_sum = 0.0
+            for c in 0u64..k {
+                let cls = classes[c]
+                let cls_w = 0.0
+                for i in 0u64..n {
+                    let is_pos = y_true[i] == cls
+                    y_bin[i] = if is_pos { 1i64 } else { 0i64 }
+                    s_col[i] = y_score.data[i * y_score.ld + c]
+                    if is_pos {
+                        cls_w += match sample_weight {
+                            .None => 1.0
+                            .Some(sw) => sw[i]
+                        }
+                    }
+                }
+                let weight_c = match average {
+                    .Macro => 1.0
+                    .Weighted => cls_w
+                    .Micro => 1.0
+                }
+                if average is .Weighted && weight_c == 0.0 {
+                    continue
+                }
+                let auc_c = match sample_weight {
+                    .None => roc_auc_score(y_bin, s_col)?
+                    .Some(sw) => roc_auc_score_weighted(y_bin, s_col, sw)?
+                }
+                weighted_sum += weight_c * auc_c
+                total_w += weight_c
+            }
+            if total_w <= 0.0 { 0.0 } else { weighted_sum / total_w }
+        }
+    }
+}

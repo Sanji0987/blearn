@@ -9,7 +9,7 @@ from sklearn.model_selection import GroupKFold, KFold, LeaveOneGroupOut, Stratif
 
 def pack_folds(splits):
     return [
-        {"train": [int(i) for i in tr], "test": [int(i) for te in [te] for i in te]}
+        {"train": [int(i) for i in tr], "test": [int(i) for i in te]}
         for tr, te in splits
     ]
 
@@ -19,7 +19,7 @@ def main():
     root = Path(__file__).resolve().parent.parent
     out_path = root / "fixtures" / "split.json"
 
-    # 1. KFold cases (exact division, uneven remainder, minimal 2 splits)
+    # 1. KFold cases
     kfold_cases = []
     for name, n_samples, n_splits in [
         ("even_10_5", 10, 5),
@@ -37,16 +37,16 @@ def main():
             }
         )
 
-    # 2. StratifiedKFold cases (binary, multiclass appearance-order, imbalanced, small class < n_splits)
-    y_multi = [5, 2, 5, 1, 2, 5, 1, 5, 2, 1, 5, 2, 1, 5, 2, 1, 5, 2]
-    y_rand = rng.choice([10, 3, 7, 1], size=60, p=[0.4, 0.3, 0.2, 0.1]).tolist()
-    y_rare = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2]  # class 2 has 2 < 5 splits
+    # 2. StratifiedKFold cases (including signed labels [-1, 1] and appearance order)
+    y_multi = [5, -2, 5, 1, -2, 5, 1, 5, -2, 1, 5, -2, 1, 5, -2, 1, 5, -2]
+    y_rand = rng.choice([-10, 3, 7, -1], size=60, p=[0.4, 0.3, 0.2, 0.1]).tolist()
+    y_rare = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2]
     skf_cases = []
     for name, y, n_splits in [
-        ("binary_12_3", [0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1], 3),
+        ("signed_binary_12_3", [-1, 1, -1, 1, -1, 1, -1, -1, 1, 1, -1, 1], 3),
         ("multiclass_appearance_order", y_multi, 4),
         ("rare_class_under_nsplits", y_rare, 5),
-        ("random_60_5", y_rand, 5),
+        ("random_60_5_signed", y_rand, 5),
     ]:
         skf = StratifiedKFold(n_splits=n_splits, shuffle=False)
         skf_cases.append(
@@ -58,17 +58,17 @@ def main():
             }
         )
 
-    # 3. GroupKFold cases (equal-size ties to test reverse-stable tie break, skewed groups, exact n_groups==n_splits)
-    g_ties = [0, 0, 2, 2, 3, 3, 1, 1, 5, 5]
-    g_skewed = [10, 10, 10, 10, 10, 10, 2, 2, 2, 7, 7, 7, 4, 4, 9, 1, 1, 8]
-    g_rand = rng.integers(0, 17, size=80).tolist()
+    # 3. GroupKFold cases (equal ties, negative IDs, skewed groups, exact n_groups==n_splits)
+    g_ties = [-5, -5, 2, 2, 3, 3, -1, -1, 5, 5]
+    g_skewed = [10, 10, 10, 10, 10, 10, -2, -2, -2, 7, 7, 7, 4, 4, 9, -1, -1, 8]
+    g_rand = rng.integers(-8, 9, size=80).tolist()
     gkf_cases = []
     for name, groups, n_splits in [
         ("doc_equal_ties", [0, 0, 2, 2, 3, 3], 2),
-        ("five_tied_pairs", g_ties, 3),
-        ("skewed_weights", g_skewed, 4),
-        ("exact_groups_eq_splits", [100, 50, 100, 20, 50, 20], 3),
-        ("random_80_5", g_rand, 5),
+        ("five_tied_signed_pairs", g_ties, 3),
+        ("skewed_signed_weights", g_skewed, 4),
+        ("exact_groups_eq_splits", [100, -50, 100, 20, -50, 20], 3),
+        ("random_80_5_signed", g_rand, 5),
     ]:
         gkf = GroupKFold(n_splits=n_splits, shuffle=False)
         gkf_cases.append(
@@ -80,11 +80,11 @@ def main():
             }
         )
 
-    # 4. LeaveOneGroupOut cases (non-contiguous & unsorted group IDs)
+    # 4. LeaveOneGroupOut cases (signed & unsorted group IDs)
     logo_cases = []
     for name, groups in [
         ("basic_3_groups", [1, 1, 2, 2, 3, 3]),
-        ("unsorted_large_ids", [500, 10, 500, 42, 10, 42, 99, 10]),
+        ("unsorted_signed_ids", [500, -10, 500, 42, -10, 42, -99, -10]),
     ]:
         logo = LeaveOneGroupOut()
         logo_cases.append(
