@@ -1,55 +1,92 @@
-# `blearn`
+# blearn
 
-**One Blood implementation. Native performance. Browser accessibility. Interactive experimentation. Reproducible results.**
+Machine learning building blocks written in [Blood](https://github.com/anomalyco/blood). It follows scikit-learn's behaviour and runs natively or as WebAssembly.
 
-`blearn` is a pure-CPU, zero-`unsafe`, `scikit-learn`-compatible machine learning library written in the [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.25`), compiling the **exact same Blood implementations** to both high-performance **native binaries** and freestanding **WebAssembly (`wasm32-unknown-unknown`)** for interactive, local-first, offline browser ML workflows.
+**This is early work.** There are no models yet, only the parts you need before training one. The API will change.
 
-## Architecture Principles
+## What's here
 
-- **`scikit-learn`-level fidelity first (no silent narrowing):** Target real, general `scikit-learn` semantics, edge cases, and representative/adversarial workloads. Any feature that cannot be matched cleanly — or intentional mathematical improvements (such as Chan-Golub-LeVeque corrected `r2_score` on catastrophic-cancellation inputs) — is documented explicitly rather than silently narrowed.
-- **One Blood implementation across Native & WASM:** All numerical computation, data processing, statistics, preprocessing, training, inference, evaluation, and visualization coordinates are written in Blood (`caps: []` on the core library). JavaScript/TypeScript is kept strictly to browser UI, Web Worker orchestration, and rendering.
-- **Type-safe `Options` / fitted `Model` split & typed failures:** Calling `transform()` or `predict()` on an unfitted estimator is a compile-time error; invalid inputs, shape mismatches, `NaN`/`Inf`, and CSV syntax errors return structured `fails { Error }` values rather than trapping.
-- **Zero `unsafe` & portable parallelism:** Uses Blood's `std.simd`, `std.tasks.Tasks` (`PoolTasks` natively, `Tasks.Deterministic` on VM, single-threaded inline / Web Worker pools in browsers), and first-party Blood packages (`blas`, `csv`, `verify`).
-- **Four-gate continuous verification:** Every module passes Gate 1 (fixtures, ≥128-seed `std.Tape` property tests, scale-aware live differential oracle against pinned `scikit-learn`/`NumPy`/`SciPy`), Gate 2 (shared-dataset native benchmarks with full-output SHA-256 equivalence & clean RSS breakdown), Gate 3 (freestanding WASM parity, size & leak checks), and Gate 4 (interactive browser demo from Phase 2 onward).
+- **Data:** matrices, CSV parsing, means, variances, quantiles and ranks
+- **Metrics:** R², MSE, MAE, ROC curves, ROC AUC, Pearson and Spearman
+- **Cross-validation:** KFold, StratifiedKFold, GroupKFold and LeaveOneGroupOut
 
-## Documentation
+Preprocessing and linear models come later. See the [roadmap](docs/ROADMAP.md).
 
-- [**Roadmap & Phase Index (`docs/ROADMAP.md`)**](docs/ROADMAP.md) — Sequentially indexed plan (**Phase 1 – Phase 8**) covering continuous gates, WASM foundation, estimators, interactive demos, and browser experimentation workspace.
-- [**WASM Technical Feasibility Report (`docs/WASM_FEASIBILITY.md`)**](docs/WASM_FEASIBILITY.md) — 12-point empirical assessment of Blood `v0.0.25` WASM maturity, binary sizes, two-class FMA cancellation safeguard policy, memory management, Web Workers, serialization, and honest browser limits.
-- [**Reproducible Benchmarks (`BENCHMARKS.md`)**](BENCHMARKS.md) — Shared-dataset Blood vs. pinned `scikit-learn`/NumPy/SciPy timings, clean RSS breakdowns, and apples-to-apples WASM probe results.
-- [**Third-Party Notices (`THIRD-PARTY-NOTICES.md`)**](THIRD-PARTY-NOTICES.md) — `scikit-learn` BSD-3-Clause attribution.
+## Example
 
-## Verification & Benchmarking Commands
+You need Blood 0.0.25. Save this as `bench/src/example.blood`:
 
-```bash
-# Typecheck and lint (must report 0 findings)
-blood check
-blood lint
+```blood
+namespace bench.example
 
-# Run all native --release tests (fixtures + regressions + integration)
-blood test --release --skip-tag prop
+pub fn main() needs { std.sys.Stdio } fails { blearn.core.Error, std.sys.IoError } {
+    let csv: [u8] = "x1,x2,y\n1,5,10\n2,3,12\n3,8,19\n4,1,21\n"
+    let table = blearn.core.parse_csv_bytes(csv, blearn.core.CsvOptions {})?
+    let (x, y) = table.split_col(2u64)?
+    let (means, vars) = blearn.core.col_means_and_vars(x.view(), 0u64)?
 
-# Run VM property tests (128 seeds per suite = 1,024 randomized cases)
-blood test --tag prop --seeds 0:128
+    let pred: [f64] = [11.0, 13.0, 18.0, 20.0]
+    let r2 = blearn.metrics.r2_score(y, pred)?
+    let mae = blearn.metrics.mean_absolute_error(y, pred)?
 
-# Run live randomized differential verifier (1,080 scale-aware cases vs pinned sklearn/NumPy/SciPy)
-.venv/bin/python oracle/diff_verify.py
+    // Rows from the same group never end up in both train and validation.
+    let groups: [i64] = [1, 1, 2, 2]
+    let folds = blearn.split.GroupKFold { n_splits: 2 }.split(groups)?
 
-# Run full shared-dataset Blood vs. Python benchmark suite (100% SHA-256 + <1e-10 equivalence gate)
-.venv/bin/python bench/run_all.py
-
-# Build & verify freestanding WASM feasibility probe (0 imports, bit-for-bit native parity, leak test)
-blood build blearn.wasm_probe.root --target wasm32-unknown-unknown --emit cdylib --opt 3 -o bench/tmp/blearn_probe_o3.wasm
-node bench/wasm_probe/verify_wasm.mjs bench/tmp/blearn_probe_o3.wasm
+    std.sys.Stdio.write_out("mean x1 = ${means[0u64]}, var x1 = ${vars[0u64]}\n")?
+    std.sys.Stdio.write_out("R2 = $r2, MAE = $mae, folds = ${folds.len()}\n")?
+}
 ```
 
-## Phase Index
+```sh
+blood build bench.example.main --release -o example
+./example
+# mean x1 = 2.5, var x1 = 1.25
+# R2 = 0.9529411764705882, MAE = 1.0, folds = 2
+```
 
-- [x] **Phase 1 — Core, CSV, Metrics & CV Splitters *(Complete — Pending Approval)*:** `blearn.core` (`Matrix`/`MatView`, zero-realloc `take_rows_into`, `transpose`, overflow/underflow-safe stats & ranking, RFC 4180 strict + permissive CSV), `blearn.metrics` (`r2_score`, `MSE`, `MAE`, `roc_curve`, `roc_auc_score` weighted/partial/multiclass, `pearsonr`, `spearmanr`), `blearn.split` (`KFold`, `StratifiedKFold`, `GroupKFold`, `LeaveOneGroupOut`), 1,080-case differential verifier, shared-dataset benchmark suite, and WASM feasibility probe.
-- [ ] **Phase 2 — WASM Foundation & First Interactive Demos:** Reusable `wasm/` ABI/handle bridge, Web Worker runtime, Blood visualization primitives, validated WASM FMA safeguards, and live Stats/Correlation + CV/Leakage browser demos.
-- [ ] **Phase 3 — Preprocessing & Type-Safe Pipeline:** `StandardScaler`, `PolynomialFeatures`, `LabelEncoder`, static `Pipeline` + browser `DynamicPipeline` + interactive demo.
-- [ ] **Phase 4 — Pure-Blood Linear Algebra, `_loss` & Optimizers:** `blearn.linalg` (`service Lapack`: Cholesky, QR, SVD/`lstsq`), `blearn.loss`, and `blearn.optim` (L-BFGS + Wolfe).
-- [ ] **Phase 5 — Linear Models:** `LinearRegression`, `Ridge`, `LogisticRegression` + interactive OLS, Ridge shrinkage & 2D classification demos.
-- [ ] **Phase 6 — Trees, Random Forests & Permutation Importance:** CART `DecisionTree`, `RandomForestClassifier`, `permutation_importance` + interactive tree/split & importance demos.
-- [ ] **Phase 7 — `HistGradientBoostingRegressor` & Optimization:** Quantile `_BinMapper`, `u8` histograms, best-first growth, native `NaN` bins, `std.simd`/`PoolTasks`, `bind.Pack` + boosting demo.
-- [ ] **Phase 8 — Browser ML Experimentation Workspace & Reporting:** Modular static `web/` workspace with local persistence, experiment bundles, and customizable report export.
+## Speed
+
+One laptop (i7-13700H), one thread, 100,000 rows:
+
+| Task | blearn | Python | |
+|---|---:|---:|---:|
+| Parse a 10-column CSV | 12.7 ms | 71.7 ms (NumPy) | 5.6× |
+| ROC AUC | 3.5 ms | 26.0 ms (scikit-learn) | 7.5× |
+| GroupKFold, 5 folds | 1.3 ms | 8.1 ms (scikit-learn) | 6.2× |
+| Spearman | 12.1 ms | 21.5 ms (SciPy) | 1.8× |
+| Copy 80,000 rows of 40 columns | 6.5 ms | 7.4 ms (NumPy) | about even |
+
+[BENCHMARKS.md](BENCHMARKS.md) has the full tables and how to rerun them.
+
+## Accuracy
+
+Results are compared with scikit-learn, NumPy and SciPy on 1,080 random cases. On targets with a huge offset, such as values near 1e15, blearn's R² can differ from scikit-learn's because it avoids a rounding error there.
+
+## Known problems
+
+- Weighted MAE, MSE and R² can return 0 when weights or errors are extremely large or small.
+- Averaging MAE or MSE over several outputs can overflow to infinity near the `f64` limit.
+- Variance-weighted R² can be wrong for extremely large targets, or when an output's score is undefined.
+- For matrix inputs, a NaN error can point to the wrong cell.
+- The script that compares results with scikit-learn doesn't notice if some results are missing.
+- R², Pearson and column statistics are much slower in WebAssembly than native.
+
+## WebAssembly
+
+The library builds for `wasm32-unknown-unknown` with no host imports. There's no JavaScript package or browser demo yet. Details are in the [WebAssembly notes](docs/WASM_FEASIBILITY.md).
+
+## Tests
+
+```sh
+blood check && blood lint
+blood test --release --skip-tag prop
+blood test --tag prop --seeds 0:128
+
+uv sync
+.venv/bin/python oracle/diff_verify.py
+```
+
+## License
+
+BSD-3-Clause. Parts are ported from scikit-learn; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
