@@ -328,8 +328,8 @@ priv fn pearson_centered_simd(x: [f64], mx: f64, y: [f64], my: f64) -> f64 fails
     let s_xx = sum_xx - (sum_dx * sum_dx) / n_f
     let s_yy = sum_yy - (sum_dy * sum_dy) / n_f
     let s_xy = sum_xy - (sum_dx * sum_dy) / n_f
-    let eps_x = 1e-18 * n_f * (mx * mx + 1.0)
-    let eps_y = 1e-18 * n_f * (my * my + 1.0)
+    let eps_x = 1e-24 * n_f * (mx * mx)
+    let eps_y = 1e-24 * n_f * (my * my)
     if s_xx >= CORR_SAFE_SQ_LO
         && s_xx <= CORR_SAFE_SQ_HI
         && s_xx > eps_x

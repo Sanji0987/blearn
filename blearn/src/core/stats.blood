@@ -51,15 +51,36 @@ priv fn accum_var_row_simd(
     }
 }
 
+/// Exact negative power-of-two scale `2^-k` satisfying `scale * n_f <= 0.5`.
+///
+/// Multiplying finite inputs by `scale` shifts only the exponent (zero mantissa rounding error
+/// on large terms) and guarantees `|sum(x[i] * scale)| <= 0.5 * f64::MAX`.
+priv fn pow2_mean_scale(n_f: f64) -> f64 {
+    let scale = 0.5
+    while scale * n_f > 0.5 {
+        scale *= 0.5
+    }
+    scale
+}
+
 /// Arithmetic mean of a non-empty finite slice using `O(log n)` block-pairwise SIMD summation.
 pub fn mean(xs: [f64]) -> f64 fails { Error } {
     if xs.len() == 0u64 {
         fail .Empty
     }
-    let mu = pairwise_sum(xs) / xs.len().to_f64()
+    let n_f = xs.len().to_f64()
+    let mu = pairwise_sum(xs) / n_f
     if !mu.is_finite() {
         check_finite_slice(xs)?
-        return neumaier_sum_scaled(xs, 1.0 / xs.len().to_f64())
+        let lo = xs[0u64]
+        let hi = lo
+        for x in xs {
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+        }
+        let scale = pow2_mean_scale(n_f)
+        let m = neumaier_sum_scaled(xs, scale) / (n_f * scale)
+        return if m < lo { lo } else if m > hi { hi } else { m }
     }
     mu
 }
@@ -280,7 +301,7 @@ pub fn variance(xs: [f64], ddof: u64) -> f64 fails { Error } {
 
     let mu = mean(xs)?
     let (ss, raw_sq) = sum_sq_dev_simd(xs, mu)
-    let eps_guard = 1e-18 * xs.len().to_f64() * (mu * mu + 1.0)
+    let eps_guard = 1e-24 * xs.len().to_f64() * (mu * mu)
     if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard && ss > 1e-6 * raw_sq {
         ss / (xs.len() - ddof).to_f64()
     } else {
@@ -303,7 +324,7 @@ pub fn std_dev(xs: [f64], ddof: u64) -> f64 fails { Error } {
 
     let mu = mean(xs)?
     let (ss, raw_sq) = sum_sq_dev_simd(xs, mu)
-    let eps_guard = 1e-18 * xs.len().to_f64() * (mu * mu + 1.0)
+    let eps_guard = 1e-24 * xs.len().to_f64() * (mu * mu)
     if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard && ss > 1e-6 * raw_sq {
         (ss / (xs.len() - ddof).to_f64()).sqrt()
     } else {
@@ -342,14 +363,21 @@ pub fn col_means(x: MatView) -> Vec<f64> fails { Error } {
     }
     if any_non_finite {
         check_finite_matrix(x)?
-        let inv_n = 1.0 / n_f
+        let scale = pow2_mean_scale(n_f)
+        let denom_s = n_f * scale
         for c in 0u64..cols {
             if !sums[c].is_finite() {
+                let lo = x.data[c]
+                let hi = lo
                 let s_ns = NeumaierSum.new()
                 for rr in 0u64..rows {
-                    s_ns.add(x.data[rr * x.ld + c] * inv_n)
+                    let v = x.data[rr * x.ld + c]
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                    s_ns.add(v * scale)
                 }
-                sums[c] = s_ns.finish()
+                let m = s_ns.finish() / denom_s
+                sums[c] = if m < lo { lo } else if m > hi { hi } else { m }
             }
         }
     }
@@ -397,7 +425,7 @@ pub fn col_means_and_vars(x: MatView, ddof: u64) -> (Vec<f64>, Vec<f64>) fails {
         let raw_sq = sum_sq[c]
         let ss = raw_sq - (sd * sd) / n_f
         let mu = means[c]
-        let eps_guard = 1e-18 * n_f * (mu * mu + 1.0)
+        let eps_guard = 1e-24 * n_f * (mu * mu)
         if ss >= SAFE_SQ_LO && ss <= SAFE_SQ_HI && ss > eps_guard && ss > 1e-6 * raw_sq {
             sum_sq[c] = ss / denom
         } else {

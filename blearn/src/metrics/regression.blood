@@ -269,7 +269,7 @@ priv fn r2_unweighted_core(
     dev_all.merge(dev_tail)
     let sum_dev = dev_all.finish()
     let denom = ss_tot - (sum_dev * sum_dev) / n_f
-    let eps_guard = 1e-18 * n_f * (mu * mu + 1.0)
+    let eps_guard = 1e-24 * n_f * (mu * mu)
     if denom >= REG_SAFE_SQ_LO
         && denom <= REG_SAFE_SQ_HI
         && denom > eps_guard
@@ -608,7 +608,7 @@ priv fn r2_weighted_core(
 
     let denom = ss_tot - (sum_dev * sum_dev) / w_sum
     // Guard against constant-target / large-offset cancellation and near-zero R² cancellation.
-    let eps_guard = 1e-18 * w_sum * (mu * mu + 1.0)
+    let eps_guard = 1e-24 * w_sum * (mu * mu)
     if denom >= REG_SAFE_SQ_LO
         && denom <= REG_SAFE_SQ_HI
         && denom > eps_guard

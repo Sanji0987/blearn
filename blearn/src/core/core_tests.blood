@@ -453,6 +453,30 @@ test "Neumaier compensated summation handles catastrophic cancellation, merging,
     assert approx_eq(std_dev(bulk, 0u64)?, want_var.sqrt(), 0.0, 1e-12)
 }
 
+test "mean and col_means stay finite and exact near f64::MAX for every length 2..=1024" {
+    let fmax: f64 = 1.7976931348623157e308
+    for n in 2u64..1025u64 {
+        let pos = Vec.filled<f64>(n, fmax)
+        let m_pos = mean(pos)?
+        assert m_pos.is_finite() && m_pos == fmax
+
+        let neg = Vec.filled<f64>(n, -fmax)
+        let m_neg = mean(neg)?
+        assert m_neg.is_finite() && m_neg == -fmax
+
+        // Check col_means on a 2-column matrix (col 0 = +fmax, col 1 = -fmax) for every length 2..=1024
+        let raw = Vec.with_capacity<f64>(n * 2u64)
+        for _ in 0u64..n {
+            raw.push(fmax)
+            raw.push(-fmax)
+        }
+        let mat = Matrix.new(n, 2u64, move raw)?
+        let cm = col_means(mat.view())?
+        assert cm[0u64].is_finite() && cm[0u64] == fmax
+        assert cm[1u64].is_finite() && cm[1u64] == -fmax
+    }
+}
+
 test "CsvTable.split_col separates features and target" {
     let text: [u8] = "x1,x2,y\n1.0,2.0,10.0\n3.0,4.0,20.0\n"
     let tbl = parse_csv_bytes(text, CsvOptions {})?
