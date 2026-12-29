@@ -395,6 +395,53 @@ test "metrics numerical stability: pearsonr overflow/underflow, r2_score exact 1
     assert mae_opp_unw.is_finite() && approx_eq(mae_opp_unw, 1.5e308, 0.0, 1e-12)
 }
 
+test "weighted MAE, MSE, and R2 handle extreme exponents, subnormals, and mismatched weights" {
+    // 1. MAE: three errors of 5e-324 (min subnormal), unit weights -> exact 5e-324
+    let sub = 5e-324
+    let mae_sub = mean_absolute_error_weighted([sub, sub, sub], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    assert mae_sub == sub
+
+    // 2. MAE: three errors of 1e308, unit weights -> 1e308
+    let mae_big = mean_absolute_error_weighted([1e308, 1e308, 1e308], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])?
+    assert mae_big.is_finite() && approx_eq(mae_big, 1e308, 0.0, 1e-12)
+
+    // 3. MAE: errors [1e200, 0], weights [1e-200, 1e200] -> 1e-200
+    let mae_mix1 = mean_absolute_error_weighted([1e200, 0.0], [0.0, 0.0], [1e-200, 1e200])?
+    assert approx_eq(mae_mix1, 1e-200, 0.0, 1e-12)
+
+    // 4. MAE: errors [1e200, 1e-200], weights [1e-200, 1e200] -> 2e-200
+    let mae_mix2 = mean_absolute_error_weighted([1e200, 1e-200], [0.0, 0.0], [1e-200, 1e200])?
+    assert approx_eq(mae_mix2, 2e-200, 0.0, 1e-12)
+
+    // 5. MSE: errors [1e150, 0], weights [1e-200, 1e200] -> 1e-100
+    let mse_mix = mean_squared_error_weighted([1e150, 0.0], [0.0, 0.0], [1e-200, 1e200])?
+    assert approx_eq(mse_mix, 1e-100, 0.0, 1e-12)
+
+    // 6. R²: y [1e150, 0], pred [5e149, 0], weights [1e-200, 1e200] -> 0.75
+    let r2_mix = r2_score_weighted([1e150, 0.0], [5e149, 0.0], [1e-200, 1e200], R2Options {})?
+    assert approx_eq(r2_mix, 0.75, 0.0, 1e-12)
+
+    // Beyond [1e-200, 1e200] fast-path bounds: guarantee scaled path exercises all three metrics.
+    let mae_scaled = mean_absolute_error_weighted([1e250, 1e-250], [0.0, 0.0], [1e-250, 1e250])?
+    assert approx_eq(mae_scaled, 2e-250, 0.0, 1e-12)
+    let mse_scaled = mean_squared_error_weighted([1e200, 0.0], [0.0, 0.0], [1e-250, 1e250])?
+    assert approx_eq(mse_scaled, 1e-100, 0.0, 1e-12)
+    let r2_scaled_hi = r2_score_weighted([1e250, 0.0], [5e249, 0.0], [1e-250, 1e250], R2Options {})?
+    assert approx_eq(r2_scaled_hi, 0.75, 0.0, 1e-12)
+    let r2_scaled_lo = r2_score_weighted([1e-200, 0.0], [5e-201, 0.0], [1e-200, 1e200], R2Options {})?
+    assert approx_eq(r2_scaled_lo, 0.75, 0.0, 1e-12)
+    let r2_scaled_off = r2_score_weighted([1e150, 1.0], [5e149, 1.0], [1e-200, 1e200], R2Options {})?
+    assert approx_eq(r2_scaled_off, 0.75, 0.0, 1e-12)
+    let r2_sub = r2_score_weighted([sub, 0.0], [0.0, 0.0], [1.0, 1.0], R2Options {})?
+    assert approx_eq(r2_sub, -1.0, 0.0, 1e-12)
+    let r2_opp = r2_score_weighted([1.5e308, -1.5e308], [0.75e308, -0.75e308], [1.0, 1.0], R2Options {})?
+    assert approx_eq(r2_opp, 0.75, 0.0, 1e-12)
+
+    // Non-finite input at zero-weight index must still be caught on fast-path fallback
+    assert (try mean_absolute_error_weighted([std.f64.NAN, 1.0], [0.0, 2.0], [0.0, 1.0])) is .Err(.NonFinite { index: 0u64 })
+    assert (try mean_squared_error_weighted([std.f64.INFINITY, 1.0], [0.0, 2.0], [0.0, 1.0])) is .Err(.NonFinite { index: 0u64 })
+}
+
 test "pairwise summation bounds large-N drift across R2, MSE, MAE, and Pearson" {
     // 100,000 samples with non-dyadic values & fractional weights: exact analytic answers
     // y_true alternates 0.1 / 0.3 (mean = 0.2, var = 0.01)

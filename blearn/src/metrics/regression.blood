@@ -21,6 +21,291 @@ pub enum MultiOutput {
     VarianceWeighted
 }
 
+/// Extended-exponent floating-point value `val * 2^exp` without `f64` exponent limits.
+/// When `val == 0.0`, `exp == 0`.
+@derive(Copy)
+priv struct ScaledVal {
+    pub val: f64
+    pub exp: i64
+}
+
+/// Term kind accumulated by [[scaled_weighted_sum]].
+@derive(Copy, Eq)
+priv enum ScaledTermMode {
+    /// `sum(w_i * |y_true_i - y_pred_i|)` (weighted MAE).
+    AbsErr
+    /// `sum(w_i * (y_true_i - y_pred_i)^2)` (weighted MSE and weighted R² `SS_res`).
+    SqErr
+    /// `sum(w_i * ((y_true_i - y_ref) - d_bar))` (weighted R² centered mean and Chan `sum_dev`).
+    SignedCentered
+    /// `sum(w_i * ((y_true_i - y_ref) - d_bar)^2)` (weighted R² `SS_tot`).
+    SqCentered
+    /// `sum(w_i * p_i * (t_i + e_i))` for near-zero weighted R² cancellation avoidance.
+    DiffSqCentered
+}
+
+/// Exact power-of-two factor `2^54` for normalizing subnormal `f64` values without rounding.
+priv const POW2_54: f64 = 18014398509481984.0
+/// Exact power-of-two factor `2^-54` for exact round-to-nearest-even subnormal reconstruction.
+priv const POW2_NEG54: f64 = 5.551115123125783e-17
+
+/// Exact IEEE-754 mantissa-exponent split `x = m * 2^e` with `|m| in [1.0, 2.0)` for finite
+/// non-zero `x` (including subnormals down to `5e-324`). Returns `{ val: 0.0, exp: 0 }` for zero.
+@inline(always)
+priv fn split_f64(x: f64) -> ScaledVal {
+    if x == 0.0 {
+        return ScaledVal { val: 0.0, exp: 0i64 }
+    }
+    let bits = x.to_bits()
+    let e_bits = (bits >> 52u64) & 0x7FFu64
+    if e_bits != 0u64 {
+        let m_bits = (bits & 0x800F_FFFF_FFFF_FFFFu64) | (1023u64 << 52u64)
+        ScaledVal { val: std.f64.from_bits(m_bits), exp: e_bits.to_i64() - 1023i64 }
+    } else {
+        let xn = x * POW2_54
+        let nb = xn.to_bits()
+        let ne = (nb >> 52u64) & 0x7FFu64
+        let m_bits = (nb & 0x800F_FFFF_FFFF_FFFFu64) | (1023u64 << 52u64)
+        ScaledVal { val: std.f64.from_bits(m_bits), exp: ne.to_i64() - 1023i64 - 54i64 }
+    }
+}
+
+/// Exact power of two `2^shift` for `shift <= 0`; returns `0.0` when `shift < -1022`.
+@inline(always)
+priv fn pow2_neg(shift: i64) -> f64 {
+    if shift < -1022i64 {
+        0.0
+    } else {
+        std.f64.from_bits(((shift + 1023i64).to_u64()) << 52u64)
+    }
+}
+
+/// Apply `* 2^exp` to `val` once, handling normal range, exact subnormals down to `5e-324`,
+/// overflow to `±Inf`, and underflow to `±0.0`.
+@inline(always)
+priv fn ldexp_f64(val: f64, exp: i64) -> f64 {
+    if val == 0.0 || !val.is_finite() || exp == 0i64 {
+        return val
+    }
+    let s = split_f64(val)
+    let total_exp = s.exp + exp
+    if total_exp > 1023i64 {
+        return if s.val < 0.0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if total_exp >= -1022i64 {
+        let out_bits = (s.val.to_bits() & 0x800F_FFFF_FFFF_FFFFu64) | (((total_exp + 1023i64).to_u64()) << 52u64)
+        return std.f64.from_bits(out_bits)
+    }
+    if total_exp >= -1075i64 {
+        let shifted_bits =
+            (s.val.to_bits() & 0x800F_FFFF_FFFF_FFFFu64) | (((total_exp + 54i64 + 1023i64).to_u64()) << 52u64)
+        return std.f64.from_bits(shifted_bits) * POW2_NEG54
+    }
+    if s.val < 0.0 { -0.0 } else { 0.0 }
+}
+
+/// Normalize `(v, exp)` into a canonical [[ScaledVal]] with `|val| in [1.0, 2.0)` (or zero).
+@inline(always)
+priv fn scaled_normalize(v: f64, exp: i64) -> ScaledVal {
+    if v == 0.0 {
+        ScaledVal { val: 0.0, exp: 0i64 }
+    } else {
+        let s = split_f64(v)
+        ScaledVal { val: s.val, exp: s.exp + exp }
+    }
+}
+
+/// Compute `a - b` as a [[ScaledVal]], subtracting directly and halving inputs only on overflow.
+@inline(always)
+priv fn safe_diff_scaled(a: f64, b: f64) -> ScaledVal {
+    let d = a - b
+    if d.is_finite() {
+        split_f64(d)
+    } else {
+        let half = split_f64(a * 0.5 - b * 0.5)
+        ScaledVal { val: half.val, exp: half.exp + 1i64 }
+    }
+}
+
+/// Subtract two [[ScaledVal]]s without intermediate `f64` overflow or underflow.
+@inline(always)
+priv fn scaled_sub(a: ScaledVal, b: ScaledVal) -> ScaledVal {
+    if b.val == 0.0 {
+        return a
+    }
+    if a.val == 0.0 {
+        return ScaledVal { val: -b.val, exp: b.exp }
+    }
+    if a.exp >= b.exp {
+        let shift = b.exp - a.exp
+        if shift < -1022i64 {
+            return a
+        }
+        scaled_normalize(a.val - b.val * pow2_neg(shift), a.exp)
+    } else {
+        let shift = a.exp - b.exp
+        if shift < -1022i64 {
+            return ScaledVal { val: -b.val, exp: b.exp }
+        }
+        scaled_normalize(a.val * pow2_neg(shift) - b.val, b.exp)
+    }
+}
+
+/// Add two [[ScaledVal]]s without intermediate `f64` overflow or underflow.
+@inline(always)
+priv fn scaled_add(a: ScaledVal, b: ScaledVal) -> ScaledVal {
+    scaled_sub(a, ScaledVal { val: -b.val, exp: b.exp })
+}
+
+/// Multiply two [[ScaledVal]]s without intermediate `f64` overflow or underflow.
+@inline(always)
+priv fn scaled_mul(a: ScaledVal, b: ScaledVal) -> ScaledVal {
+    if a.val == 0.0 || b.val == 0.0 {
+        return ScaledVal { val: 0.0, exp: 0i64 }
+    }
+    scaled_normalize(a.val * b.val, a.exp + b.exp)
+}
+
+/// Divide two [[ScaledVal]]s without intermediate `f64` overflow or underflow.
+@inline(always)
+priv fn scaled_div(num: ScaledVal, den: ScaledVal) -> ScaledVal {
+    if num.val == 0.0 {
+        return ScaledVal { val: 0.0, exp: 0i64 }
+    }
+    scaled_normalize(num.val / den.val, num.exp - den.exp)
+}
+
+/// Convert `num / den` to `f64`, applying the combined power-of-two exponent once at the end.
+@inline(always)
+priv fn scaled_div_f64(num: ScaledVal, den: ScaledVal) -> f64 {
+    if num.val == 0.0 {
+        return 0.0
+    }
+    ldexp_f64(num.val / den.val, num.exp - den.exp)
+}
+
+/// Validate `sample_weight` length, finiteness, non-negativity, and at least one positive weight
+/// without computing `w / max_w`.
+priv fn validate_sample_weight_finite(sw: [f64], expected_len: u64) fails { blearn.core.Error } {
+    if sw.len() != expected_len {
+        fail .Shape { expected: expected_len, actual: sw.len() }
+    }
+    let has_pos = false
+    for i in 0u64..expected_len {
+        let w = sw[i]
+        if !w.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        if w < 0.0 {
+            fail .BadOption
+        }
+        if w > 0.0 {
+            has_pos = true
+        }
+    }
+    if !has_pos {
+        fail .BadOption
+    }
+}
+
+/// Compute one sample's un-weighted error/deviation factor for [[scaled_weighted_sum]].
+@inline(always)
+priv fn scaled_term(
+    y_t: f64,
+    y_p: f64,
+    y_ref: f64,
+    d_bar: ScaledVal,
+    mode: ScaledTermMode,
+) -> ScaledVal {
+    match mode {
+        .AbsErr => {
+            let d = safe_diff_scaled(y_t, y_p)
+            ScaledVal { val: d.val.abs(), exp: d.exp }
+        }
+        .SqErr => {
+            let d = safe_diff_scaled(y_t, y_p)
+            ScaledVal { val: d.val * d.val, exp: 2i64 * d.exp }
+        }
+        .SignedCentered => scaled_sub(safe_diff_scaled(y_t, y_ref), d_bar)
+        .SqCentered => {
+            let d = scaled_sub(safe_diff_scaled(y_t, y_ref), d_bar)
+            ScaledVal { val: d.val * d.val, exp: 2i64 * d.exp }
+        }
+        .DiffSqCentered => {
+            let t = scaled_sub(safe_diff_scaled(y_t, y_ref), d_bar)
+            let e = safe_diff_scaled(y_t, y_p)
+            let p = scaled_sub(safe_diff_scaled(y_p, y_ref), d_bar)
+            scaled_mul(p, scaled_add(t, e))
+        }
+    }
+}
+
+/// Shared extended-exponent weighted reduction for weighted MAE, MSE, and R².
+///
+/// Splits every nonzero weight and error/deviation into mantissa + power-of-two exponent via
+/// `to_bits` (handling subnormals), finds the largest term exponent `k` and largest weight
+/// exponent `kw`, accumulates scaled mantissa products and scaled weights with `NeumaierSum`,
+/// and returns normalized `(S, W)` without ever forming `w / max_w` or `M / N` first.
+priv fn scaled_weighted_sum(
+    y_true: [f64],
+    y_pred: [f64],
+    sample_weight: [f64],
+    y_ref: f64,
+    d_bar: ScaledVal,
+    mode: ScaledTermMode,
+) -> (ScaledVal, ScaledVal) {
+    let n = y_true.len()
+    let has_w = false
+    let kw: i64 = 0i64
+    let has_term = false
+    let k: i64 = 0i64
+
+    for i in 0u64..n {
+        let w = sample_weight[i]
+        if w > 0.0 {
+            let ws = split_f64(w)
+            if !has_w || ws.exp > kw {
+                kw = ws.exp
+                has_w = true
+            }
+            let term = scaled_term(y_true[i], y_pred[i], y_ref, d_bar, mode)
+            if term.val != 0.0 {
+                let t_exp = ws.exp + term.exp
+                if !has_term || t_exp > k {
+                    k = t_exp
+                    has_term = true
+                }
+            }
+        }
+    }
+
+    let w_ns = blearn.core.NeumaierSum.new()
+    let s_ns = blearn.core.NeumaierSum.new()
+    for i in 0u64..n {
+        let w = sample_weight[i]
+        if w > 0.0 {
+            let ws = split_f64(w)
+            let w_shift = ws.exp - kw
+            if w_shift >= -1022i64 {
+                w_ns.add(ws.val * pow2_neg(w_shift))
+            }
+            if has_term {
+                let term = scaled_term(y_true[i], y_pred[i], y_ref, d_bar, mode)
+                if term.val != 0.0 {
+                    let t_shift = (ws.exp + term.exp) - k
+                    if t_shift >= -1022i64 {
+                        s_ns.add((ws.val * term.val) * pow2_neg(t_shift))
+                    }
+                }
+            }
+        }
+    }
+
+    let w_tot = if has_w { scaled_normalize(w_ns.finish(), kw) } else { ScaledVal { val: 0.0, exp: 0i64 } }
+    let s_tot = if has_term { scaled_normalize(s_ns.finish(), k) } else { ScaledVal { val: 0.0, exp: 0i64 } }
+    (s_tot, w_tot)
+}
+
 /// Validate `sample_weight` and return `(max_w, scaled_sum)` where `scaled_sum = sum(w / max_w)`
 /// is guaranteed finite in `[1.0, expected_len]` for any valid positive finite weights across the
 /// entire `f64` exponent range (including `1e200`, `1e-200`, and `1e308`).
@@ -287,7 +572,7 @@ priv fn r2_unweighted_core(
 }
 
 /// Overflow-, underflow-, constant-target-, and cancellation-safe weighted R² fallback using
-/// reference-point centering and Neumaier compensated accumulation.
+/// reference-point centering and the shared exponent-mantissa helper [[scaled_weighted_sum]].
 priv fn r2_weighted_scaled(
     y_true: [f64],
     y_pred: [f64],
@@ -297,13 +582,13 @@ priv fn r2_weighted_scaled(
     let n = y_true.len()
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
-    let (max_w, w_scaled_sum) = validate_sample_weight_scale(sample_weight, n)?
+    validate_sample_weight_finite(sample_weight, n)?
 
     // Exact constant-target check across active (w > 0) samples; also locate max-weight anchor.
     let has_active = false
     let first_t = 0.0
     let all_eq_t = true
-    let max_r_active = 0.0
+    let any_active_err = false
     let max_w_idx: u64 = 0u64
     let best_w = 0.0
     for i in 0u64..n {
@@ -323,131 +608,85 @@ priv fn r2_weighted_scaled(
                     max_w_idx = i
                 }
             }
-            let dr = (y_true[i] - y_pred[i]).abs()
-            if dr > max_r_active { max_r_active = dr }
+            if y_true[i] != y_pred[i] {
+                any_active_err = true
+            }
         }
     }
     if all_eq_t {
-        return (r2_zero_denom(max_r_active, force_finite), 0.0)
+        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
     }
 
-    let max_t = blearn.core.max_abs_slice(y_true)
-    let max_p = blearn.core.max_abs_slice(y_pred)
-    let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
+    let zero_sv = ScaledVal { val: 0.0, exp: 0i64 }
 
-    // Reference-point centering: start at max-weight active sample, then refine to active sample
-    // closest to `y_ref_s + d_bar` so bulk-plus-tiny-weight-outlier distributions keep full precision.
-    let y_ref_s = y_true[max_w_idx] * pre
-    let d_ns0 = blearn.core.NeumaierSum.new()
-    for i in 0u64..n {
-        let w = sample_weight[i]
-        if w > 0.0 {
-            let wn = (w / max_w) / w_scaled_sum
-            d_ns0.add(wn * (y_true[i] * pre - y_ref_s))
-        }
-    }
-    let d_bar = d_ns0.finish()
-    let approx_mu = y_ref_s + d_bar
-    let best_ref_s = y_ref_s
-    let best_dist = (y_ref_s - approx_mu).abs()
-    for i in 0u64..n {
-        if sample_weight[i] > 0.0 {
-            let yt = y_true[i] * pre
-            let dist = (yt - approx_mu).abs()
-            if dist < best_dist {
-                best_dist = dist
-                best_ref_s = yt
-            }
-        }
-    }
-    if best_ref_s != y_ref_s {
-        y_ref_s = best_ref_s
-        let d_ns1 = blearn.core.NeumaierSum.new()
+    // Reference-point centering: start at max-weight active sample, compute centered mean via
+    // shared exponent-mantissa helper, then refine to the active sample closest to `y_ref + d_bar`.
+    let y_ref = y_true[max_w_idx]
+    let (s_d0, w_sv) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, zero_sv, .SignedCentered)
+    let d_bar = scaled_div(s_d0, w_sv)
+
+    let d_bar_f = ldexp_f64(d_bar.val, d_bar.exp)
+    let approx_mu = y_ref + d_bar_f
+    let best_ref = y_ref
+    if approx_mu.is_finite() {
+        let best_dist = (y_ref - approx_mu).abs()
         for i in 0u64..n {
-            let w = sample_weight[i]
-            if w > 0.0 {
-                let wn = (w / max_w) / w_scaled_sum
-                d_ns1.add(wn * (y_true[i] * pre - y_ref_s))
+            if sample_weight[i] > 0.0 {
+                let dist = (y_true[i] - approx_mu).abs()
+                if dist < best_dist {
+                    best_dist = dist
+                    best_ref = y_true[i]
+                }
             }
         }
-        d_bar = d_ns1.finish()
-    }
-
-    let scale_t = 0.0
-    let scale_r = 0.0
-    for i in 0u64..n {
-        if sample_weight[i] > 0.0 {
-            let yt = y_true[i] * pre
-            let yp = y_pred[i] * pre
-            let dt = ((yt - y_ref_s) - d_bar).abs()
-            let dr = (yt - yp).abs()
-            if dt > scale_t { scale_t = dt }
-            if dr > scale_r { scale_r = dr }
+    } else {
+        let approx_mu_half = y_ref * 0.5 + ldexp_f64(d_bar.val, d_bar.exp - 1i64)
+        let best_dist = (y_ref * 0.5 - approx_mu_half).abs()
+        for i in 0u64..n {
+            if sample_weight[i] > 0.0 {
+                let dist = (y_true[i] * 0.5 - approx_mu_half).abs()
+                if dist < best_dist {
+                    best_dist = dist
+                    best_ref = y_true[i]
+                }
+            }
         }
     }
-
-    if scale_t == 0.0 {
-        return (r2_zero_denom(scale_r, force_finite), 0.0)
+    if best_ref != y_ref {
+        y_ref = best_ref
+        let (s_d1, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, zero_sv, .SignedCentered)
+        d_bar = scaled_div(s_d1, w_sv)
     }
 
-    let ss_tot_ns = blearn.core.NeumaierSum.new()
-    let sum_dev_ns = blearn.core.NeumaierSum.new()
-    let wn_ns = blearn.core.NeumaierSum.new()
-    for i in 0u64..n {
-        let w = sample_weight[i]
-        if w > 0.0 {
-            let wn = (w / max_w) / w_scaled_sum
-            let dt = ((y_true[i] * pre - y_ref_s) - d_bar) / scale_t
-            wn_ns.add(wn)
-            sum_dev_ns.add(wn * dt)
-            ss_tot_ns.add((wn * dt) * dt)
-        }
+    let (ss_tot_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, d_bar, .SqCentered)
+    if ss_tot_sv.val <= 0.0 {
+        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
     }
-    let ss_tot_u = ss_tot_ns.finish()
-    let sum_dev_u = sum_dev_ns.finish()
-    let wn_sum = wn_ns.finish()
-    let denom_u = ss_tot_u - (sum_dev_u * sum_dev_u) / wn_sum
-    if denom_u <= 0.0 {
-        return (r2_zero_denom(scale_r, force_finite), 0.0)
+    let (sum_dev_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, d_bar, .SignedCentered)
+    let chan_corr = scaled_div(scaled_mul(sum_dev_sv, sum_dev_sv), w_sv)
+    let denom_sv = scaled_sub(ss_tot_sv, chan_corr)
+    if denom_sv.val <= 0.0 {
+        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
     }
-    // Use normalized variance weight (`denom_u * scale^2`) so multioutput VarianceWeighted works
-    // even when `max_w` is `1e200` or `1e-200` (common factor `w_sum` cancels across outputs).
-    let root_denom = (scale_t * denom_u.sqrt()) / pre
-    let raw_denom = root_denom * root_denom
-    if scale_r == 0.0 {
+    // Normalized variance weight (`denom / W`) so multioutput VarianceWeighted works across extreme weight scales.
+    let raw_denom = scaled_div_f64(denom_sv, w_sv)
+
+    if !any_active_err {
         return (1.0, raw_denom)
     }
-
-    let ss_res_ns = blearn.core.NeumaierSum.new()
-    for i in 0u64..n {
-        let w = sample_weight[i]
-        if w > 0.0 {
-            let wn = (w / max_w) / w_scaled_sum
-            let dr = (y_true[i] * pre - y_pred[i] * pre) / scale_r
-            ss_res_ns.add((wn * dr) * dr)
-        }
+    let (ss_res_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, 0.0, zero_sv, .SqErr)
+    if ss_res_sv.val == 0.0 {
+        return (1.0, raw_denom)
     }
-    let ss_res_u = ss_res_ns.finish()
-    let scale_ratio = scale_r / scale_t
-    let ratio_sq = (ss_res_u / denom_u) * (scale_ratio * scale_ratio)
+    let ratio_sq = scaled_div_f64(ss_res_sv, denom_sv)
 
     // Near R² ≈ 0 (`ratio_sq` near 1), avoid `1.0 - ratio_sq` cancellation via the exact shifted
-    // difference-of-squares identity `t^2 - e^2 = p * (t + e)` accumulated with NeumaierSum.
-    if scale_r <= 4.0 * scale_t && ratio_sq >= 0.5 && ratio_sq <= 1.5 {
-        let diff_ns = blearn.core.NeumaierSum.new()
-        for i in 0u64..n {
-            let w = sample_weight[i]
-            if w > 0.0 {
-                let wn = (w / max_w) / w_scaled_sum
-                let yt = y_true[i] * pre
-                let yp = y_pred[i] * pre
-                let t_u = ((yt - y_ref_s) - d_bar) / scale_t
-                let e_u = (yt - yp) / scale_t
-                let p_u = ((yp - y_ref_s) - d_bar) / scale_t
-                diff_ns.add(wn * p_u * (t_u + e_u))
-            }
-        }
-        return (diff_ns.finish() / denom_u, raw_denom)
+    // difference-of-squares identity `t^2 - e^2 = p * (t + e)` accumulated in extended exponents.
+    if ratio_sq >= 0.5 && ratio_sq <= 1.5 {
+        let (diff_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, d_bar, .DiffSqCentered)
+        let num_sv = scaled_sub(diff_sv, chan_corr)
+        let score = scaled_div_f64(num_sv, denom_sv)
+        return (if score == 0.0 { 0.0 } else { score }, raw_denom)
     }
     (1.0 - ratio_sq, raw_denom)
 }
@@ -528,7 +767,7 @@ priv fn r2_weighted_core(
     let w_sum = w_pw.finish()
     let wy_sum = wy_pw.finish()
 
-    if any_neg || !(w_sum > 0.0 && w_sum.is_finite() && wy_sum.is_finite()) {
+    if any_neg || !(w_sum >= REG_SAFE_SQ_LO && w_sum <= REG_SAFE_SQ_HI && wy_sum.is_finite()) {
         return r2_weighted_scaled(y_true, y_pred, sample_weight, force_finite)?
     }
 
@@ -683,7 +922,7 @@ priv fn r2_multi_eval(
         fail .BadOption
     }
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight_scale(sw, y_true.rows)?
+        validate_sample_weight_finite(sw, y_true.rows)?
     }
 
     let n_out = y_true.cols
@@ -825,7 +1064,9 @@ pub fn mean_squared_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.co
 
 /// Sample-weighted mean squared error (`sklearn.metrics.mean_squared_error(..., sample_weight=...)`).
 ///
-/// Overflow- and underflow-safe across both extreme target scales and extreme sample weights.
+/// Uses a block-pairwise `2 × f64x4` SIMD fast path when `S = sum(w * err^2)` and `W = sum(w)`
+/// both lie in `[1e-200, 1e200]`, and falls back to the shared exponent-mantissa helper
+/// [[scaled_weighted_sum]] for extreme weights, errors, subnormals, or invalid inputs.
 pub fn mean_squared_error_weighted(
     y_true: [f64],
     y_pred: [f64],
@@ -838,37 +1079,87 @@ pub fn mean_squared_error_weighted(
     if n != y_pred.len() {
         fail .Shape { expected: n, actual: y_pred.len() }
     }
+    if sample_weight.len() != n {
+        fail .Shape { expected: n, actual: sample_weight.len() }
+    }
+
+    let zero_v = std.simd.f64x4.splat(0.0)
+    let s_pw = blearn.core.PairwiseSum.new()
+    let w_pw = blearn.core.PairwiseSum.new()
+    let any_neg = false
+    let i: u64 = 0u64
+    while i < n {
+        let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+        let s_v0 = std.simd.f64x4.splat(0.0)
+        let s_v1 = std.simd.f64x4.splat(0.0)
+        let w_v0 = std.simd.f64x4.splat(0.0)
+        let w_v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            let w0 = std.simd.f64x4.load_slice(sample_weight, i)
+            let w1 = std.simd.f64x4.load_slice(sample_weight, i + 4u64)
+            if (w0 < zero_v).any() || (w1 < zero_v).any() {
+                any_neg = true
+            }
+            let d0 = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            let d1 = std.simd.f64x4.load_slice(y_true, i + 4u64) - std.simd.f64x4.load_slice(y_pred, i + 4u64)
+            s_v0 = s_v0 + (w0 * d0) * d0
+            s_v1 = s_v1 + (w1 * d1) * d1
+            w_v0 = w_v0 + w0
+            w_v1 = w_v1 + w1
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let w = std.simd.f64x4.load_slice(sample_weight, i)
+            if (w < zero_v).any() {
+                any_neg = true
+            }
+            let d = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            s_v0 = s_v0 + (w * d) * d
+            w_v0 = w_v0 + w
+            i += 4u64
+        }
+        let b_s = (s_v0 + s_v1).reduce_add()
+        let b_w = (w_v0 + w_v1).reduce_add()
+        if i < blk_end {
+            let t_s = blearn.core.PairwiseSum.new()
+            let t_w = blearn.core.PairwiseSum.new()
+            while i < blk_end {
+                let w = sample_weight[i]
+                if w < 0.0 { any_neg = true }
+                let d = y_true[i] - y_pred[i]
+                t_s.add((w * d) * d)
+                t_w.add(w)
+                i += 1u64
+            }
+            b_s += t_s.finish()
+            b_w += t_w.finish()
+        }
+        s_pw.add(b_s)
+        w_pw.add(b_w)
+    }
+    let s_fast = s_pw.finish()
+    let w_fast = w_pw.finish()
+    if !any_neg
+        && s_fast >= REG_SAFE_SQ_LO
+        && s_fast <= REG_SAFE_SQ_HI
+        && w_fast >= REG_SAFE_SQ_LO
+        && w_fast <= REG_SAFE_SQ_HI
+    {
+        return s_fast / w_fast
+    }
+
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
-    let (max_w, w_scaled_sum) = validate_sample_weight_scale(sample_weight, n)?
-
-    let max_t = blearn.core.max_abs_slice(y_true)
-    let max_p = blearn.core.max_abs_slice(y_pred)
-    let pre = if max_t > 1e300 || max_p > 1e300 { 0.25 } else { 1.0 }
-
-    let scale = 0.0
-    for i in 0u64..n {
-        if sample_weight[i] > 0.0 {
-            let d = (y_true[i] * pre - y_pred[i] * pre).abs()
-            if d > scale {
-                scale = d
-            }
-        }
-    }
-    if scale == 0.0 {
-        return 0.0
-    }
-    let total_ns = blearn.core.NeumaierSum.new()
-    for i in 0u64..n {
-        let w = sample_weight[i]
-        if w > 0.0 {
-            let wn = (w / max_w) / w_scaled_sum
-            let u = (y_true[i] * pre - y_pred[i] * pre) / scale
-            total_ns.add((u * u) * wn)
-        }
-    }
-    let rmse = (scale * total_ns.finish().sqrt()) / pre
-    rmse * rmse
+    validate_sample_weight_finite(sample_weight, n)?
+    let (s, w) = scaled_weighted_sum(
+        y_true,
+        y_pred,
+        sample_weight,
+        0.0,
+        ScaledVal { val: 0.0, exp: 0i64 },
+        .SqErr,
+    )
+    scaled_div_f64(s, w)
 }
 
 /// Per-output mean squared errors (`multioutput="raw_values"`).
@@ -886,7 +1177,7 @@ pub fn mean_squared_error_multi_raw(
         fail .Shape { expected: y_true.cols, actual: y_pred.cols }
     }
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight_scale(sw, y_true.rows)?
+        validate_sample_weight_finite(sw, y_true.rows)?
     }
     let out = Vec.with_capacity<f64>(y_true.cols)
     for c in 0u64..y_true.cols {
@@ -974,6 +1265,10 @@ pub fn mean_absolute_error(y_true: [f64], y_pred: [f64]) -> f64 fails { blearn.c
 }
 
 /// Sample-weighted mean absolute error (`sklearn.metrics.mean_absolute_error(..., sample_weight=...)`).
+///
+/// Uses a block-pairwise `2 × f64x4` SIMD fast path when `S = sum(w * |err|)` and `W = sum(w)`
+/// both lie in `[1e-200, 1e200]`, and falls back to the shared exponent-mantissa helper
+/// [[scaled_weighted_sum]] for extreme weights, errors, subnormals, or invalid inputs.
 pub fn mean_absolute_error_weighted(
     y_true: [f64],
     y_pred: [f64],
@@ -986,26 +1281,86 @@ pub fn mean_absolute_error_weighted(
     if n != y_pred.len() {
         fail .Shape { expected: n, actual: y_pred.len() }
     }
+    if sample_weight.len() != n {
+        fail .Shape { expected: n, actual: sample_weight.len() }
+    }
+
+    let zero_v = std.simd.f64x4.splat(0.0)
+    let s_pw = blearn.core.PairwiseSum.new()
+    let w_pw = blearn.core.PairwiseSum.new()
+    let any_neg = false
+    let i: u64 = 0u64
+    while i < n {
+        let blk_end = if i + blearn.core.PAIRWISE_BLOCK <= n { i + blearn.core.PAIRWISE_BLOCK } else { n }
+        let s_v0 = std.simd.f64x4.splat(0.0)
+        let s_v1 = std.simd.f64x4.splat(0.0)
+        let w_v0 = std.simd.f64x4.splat(0.0)
+        let w_v1 = std.simd.f64x4.splat(0.0)
+        while i + 8u64 <= blk_end {
+            let w0 = std.simd.f64x4.load_slice(sample_weight, i)
+            let w1 = std.simd.f64x4.load_slice(sample_weight, i + 4u64)
+            if (w0 < zero_v).any() || (w1 < zero_v).any() {
+                any_neg = true
+            }
+            let d0 = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            let d1 = std.simd.f64x4.load_slice(y_true, i + 4u64) - std.simd.f64x4.load_slice(y_pred, i + 4u64)
+            s_v0 = s_v0 + w0 * d0.abs()
+            s_v1 = s_v1 + w1 * d1.abs()
+            w_v0 = w_v0 + w0
+            w_v1 = w_v1 + w1
+            i += 8u64
+        }
+        while i + 4u64 <= blk_end {
+            let w = std.simd.f64x4.load_slice(sample_weight, i)
+            if (w < zero_v).any() {
+                any_neg = true
+            }
+            let d = std.simd.f64x4.load_slice(y_true, i) - std.simd.f64x4.load_slice(y_pred, i)
+            s_v0 = s_v0 + w * d.abs()
+            w_v0 = w_v0 + w
+            i += 4u64
+        }
+        let b_s = (s_v0 + s_v1).reduce_add()
+        let b_w = (w_v0 + w_v1).reduce_add()
+        if i < blk_end {
+            let t_s = blearn.core.PairwiseSum.new()
+            let t_w = blearn.core.PairwiseSum.new()
+            while i < blk_end {
+                let w = sample_weight[i]
+                if w < 0.0 { any_neg = true }
+                t_s.add(w * (y_true[i] - y_pred[i]).abs())
+                t_w.add(w)
+                i += 1u64
+            }
+            b_s += t_s.finish()
+            b_w += t_w.finish()
+        }
+        s_pw.add(b_s)
+        w_pw.add(b_w)
+    }
+    let s_fast = s_pw.finish()
+    let w_fast = w_pw.finish()
+    if !any_neg
+        && s_fast >= REG_SAFE_SQ_LO
+        && s_fast <= REG_SAFE_SQ_HI
+        && w_fast >= REG_SAFE_SQ_LO
+        && w_fast <= REG_SAFE_SQ_HI
+    {
+        return s_fast / w_fast
+    }
+
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
-    let (max_w, w_scaled_sum) = validate_sample_weight_scale(sample_weight, n)?
-
-    let total_ns = blearn.core.NeumaierSum.new()
-    for i in 0u64..n {
-        let w = sample_weight[i]
-        if w > 0.0 {
-            let wn = (w / max_w) / w_scaled_sum
-            let diff = (y_true[i] - y_pred[i]).abs()
-            if diff.is_finite() {
-                total_ns.add(diff * wn)
-            } else {
-                // Opposite-sign values whose difference overflows f64::MAX: exact power-of-two pre-scale.
-                let diff_s = (y_true[i] * 0.25 - y_pred[i] * 0.25).abs()
-                total_ns.add((diff_s * wn) * 4.0)
-            }
-        }
-    }
-    total_ns.finish()
+    validate_sample_weight_finite(sample_weight, n)?
+    let (s, w) = scaled_weighted_sum(
+        y_true,
+        y_pred,
+        sample_weight,
+        0.0,
+        ScaledVal { val: 0.0, exp: 0i64 },
+        .AbsErr,
+    )
+    scaled_div_f64(s, w)
 }
 
 /// Per-output mean absolute errors (`multioutput="raw_values"`).
@@ -1023,7 +1378,7 @@ pub fn mean_absolute_error_multi_raw(
         fail .Shape { expected: y_true.cols, actual: y_pred.cols }
     }
     if sample_weight is .Some(sw) {
-        let _ = validate_sample_weight_scale(sw, y_true.rows)?
+        validate_sample_weight_finite(sw, y_true.rows)?
     }
     let out = Vec.with_capacity<f64>(y_true.cols)
     for c in 0u64..y_true.cols {
