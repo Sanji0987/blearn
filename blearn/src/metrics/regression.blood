@@ -571,52 +571,17 @@ priv fn r2_unweighted_core(
     r2_unweighted_scaled(y_true, y_pred, force_finite)?
 }
 
-/// Overflow-, underflow-, constant-target-, and cancellation-safe weighted R² fallback using
-/// reference-point centering and the shared exponent-mantissa helper [[scaled_weighted_sum]].
-priv fn r2_weighted_scaled(
+/// Extended-exponent weighted R² fallback using [[scaled_weighted_sum]] when weights, targets,
+/// deviations, or errors are extreme enough to risk `f64` overflow or underflow.
+priv fn r2_weighted_extreme(
     y_true: [f64],
     y_pred: [f64],
     sample_weight: [f64],
+    max_w_idx: u64,
+    any_active_err: bool,
     force_finite: bool,
-) -> (f64, f64) fails { blearn.core.Error } {
+) -> (f64, f64) {
     let n = y_true.len()
-    blearn.core.check_finite_slice(y_true)?
-    blearn.core.check_finite_slice(y_pred)?
-    validate_sample_weight_finite(sample_weight, n)?
-
-    // Exact constant-target check across active (w > 0) samples; also locate max-weight anchor.
-    let has_active = false
-    let first_t = 0.0
-    let all_eq_t = true
-    let any_active_err = false
-    let max_w_idx: u64 = 0u64
-    let best_w = 0.0
-    for i in 0u64..n {
-        let w = sample_weight[i]
-        if w > 0.0 {
-            if !has_active {
-                first_t = y_true[i]
-                has_active = true
-                max_w_idx = i
-                best_w = w
-            } else {
-                if y_true[i] != first_t {
-                    all_eq_t = false
-                }
-                if w > best_w {
-                    best_w = w
-                    max_w_idx = i
-                }
-            }
-            if y_true[i] != y_pred[i] {
-                any_active_err = true
-            }
-        }
-    }
-    if all_eq_t {
-        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
-    }
-
     let zero_sv = ScaledVal { val: 0.0, exp: 0i64 }
 
     // Reference-point centering: start at max-weight active sample, compute centered mean via
@@ -689,6 +654,203 @@ priv fn r2_weighted_scaled(
         return (if score == 0.0 { 0.0 } else { score }, raw_denom)
     }
     (1.0 - ratio_sq, raw_denom)
+}
+
+/// Overflow-, underflow-, constant-target-, and cancellation-safe weighted R² fallback.
+///
+/// Uses plain `f64` reference-point centered `NeumaierSum` when weights, targets, deviations, and
+/// errors lie in ordinary ranges (keeping near-zero/mean-predictor R² fast), and delegates to
+/// [[r2_weighted_extreme]] (`scaled_weighted_sum`) whenever extreme scales risk overflow or underflow.
+priv fn r2_weighted_scaled(
+    y_true: [f64],
+    y_pred: [f64],
+    sample_weight: [f64],
+    force_finite: bool,
+) -> (f64, f64) fails { blearn.core.Error } {
+    let n = y_true.len()
+
+    // Single fused pass: validate finiteness/non-negativity, detect constant active targets,
+    // track active weight/value ranges, locate max-weight anchor, and sum weights.
+    let has_bad = false
+    let has_active = false
+    let first_t = 0.0
+    let all_eq_t = true
+    let any_active_err = false
+    let max_w_idx: u64 = 0u64
+    let max_w = 0.0
+    let min_pos_w = std.f64.INFINITY
+    let max_t = 0.0
+    let max_p = 0.0
+    let w_sum_ns = blearn.core.NeumaierSum.new()
+    for i in 0u64..n {
+        let yt = y_true[i]
+        let yp = y_pred[i]
+        let w = sample_weight[i]
+        if !yt.is_finite() || !yp.is_finite() || !w.is_finite() || w < 0.0 {
+            has_bad = true
+            break
+        }
+        if w > 0.0 {
+            w_sum_ns.add(w)
+            let ay = yt.abs()
+            let ap = yp.abs()
+            if ay > max_t { max_t = ay }
+            if ap > max_p { max_p = ap }
+            if !has_active {
+                first_t = yt
+                has_active = true
+                max_w_idx = i
+                max_w = w
+                min_pos_w = w
+            } else {
+                if yt != first_t {
+                    all_eq_t = false
+                }
+                if w > max_w {
+                    max_w = w
+                    max_w_idx = i
+                }
+                if w < min_pos_w {
+                    min_pos_w = w
+                }
+            }
+            if yt != yp {
+                any_active_err = true
+            }
+        }
+    }
+    if has_bad {
+        blearn.core.check_finite_slice(y_true)?
+        blearn.core.check_finite_slice(y_pred)?
+        validate_sample_weight_finite(sample_weight, n)?
+    }
+    if !has_active {
+        fail .BadOption
+    }
+    if all_eq_t {
+        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
+    }
+
+    let w_sum = w_sum_ns.finish()
+    let ordinary_inputs =
+        min_pos_w >= 1e-50
+        && max_w <= 1e50
+        && w_sum >= 1e-50
+        && w_sum <= 1e50
+        && min_pos_w / w_sum >= 1e-50
+        && max_t <= 1e50
+        && max_p <= 1e50
+    if !ordinary_inputs {
+        return r2_weighted_extreme(y_true, y_pred, sample_weight, max_w_idx, any_active_err, force_finite)
+    }
+
+    // Plain f64 reference-point centering with NeumaierSum (ordinary ranges: no overflow/underflow).
+    let inv_w_sum = 1.0 / w_sum
+    let y_ref = y_true[max_w_idx]
+    let d_ns0 = blearn.core.NeumaierSum.new()
+    for i in 0u64..n {
+        let w = sample_weight[i]
+        if w > 0.0 {
+            d_ns0.add((w * inv_w_sum) * (y_true[i] - y_ref))
+        }
+    }
+    let d_bar = d_ns0.finish()
+    let approx_mu = y_ref + d_bar
+    let best_ref = y_ref
+    let best_dist = (y_ref - approx_mu).abs()
+    for i in 0u64..n {
+        if sample_weight[i] > 0.0 {
+            let dist = (y_true[i] - approx_mu).abs()
+            if dist < best_dist {
+                best_dist = dist
+                best_ref = y_true[i]
+            }
+        }
+    }
+    if best_ref != y_ref {
+        y_ref = best_ref
+        let d_ns1 = blearn.core.NeumaierSum.new()
+        for i in 0u64..n {
+            let w = sample_weight[i]
+            if w > 0.0 {
+                d_ns1.add((w * inv_w_sum) * (y_true[i] - y_ref))
+            }
+        }
+        d_bar = d_ns1.finish()
+    }
+
+    // Fused pass: compute normalized SS_tot, Chan sum_dev, SS_res, and deviation/error scales.
+    let ss_tot_ns = blearn.core.NeumaierSum.new()
+    let sum_dev_ns = blearn.core.NeumaierSum.new()
+    let wn_ns = blearn.core.NeumaierSum.new()
+    let ss_res_ns = blearn.core.NeumaierSum.new()
+    let scale_t = 0.0
+    let scale_r = 0.0
+    for i in 0u64..n {
+        let w = sample_weight[i]
+        if w > 0.0 {
+            let wn = w * inv_w_sum
+            let yt = y_true[i]
+            let dt = (yt - y_ref) - d_bar
+            let dr = yt - y_pred[i]
+            let adt = dt.abs()
+            let adr = dr.abs()
+            if adt > scale_t { scale_t = adt }
+            if adr > scale_r { scale_r = adr }
+            wn_ns.add(wn)
+            let w_dt = wn * dt
+            sum_dev_ns.add(w_dt)
+            ss_tot_ns.add(w_dt * dt)
+            ss_res_ns.add((wn * dr) * dr)
+        }
+    }
+    if scale_t < 1e-50 || (scale_r > 0.0 && scale_r < 1e-50) {
+        return r2_weighted_extreme(y_true, y_pred, sample_weight, max_w_idx, any_active_err, force_finite)
+    }
+
+    let ss_tot = ss_tot_ns.finish()
+    let sum_dev = sum_dev_ns.finish()
+    let wn_sum = wn_ns.finish()
+    let chan_corr = (sum_dev * sum_dev) / wn_sum
+    let denom = ss_tot - chan_corr
+    if denom <= 1e-250 || !denom.is_finite() {
+        return r2_weighted_extreme(y_true, y_pred, sample_weight, max_w_idx, any_active_err, force_finite)
+    }
+    if !any_active_err {
+        return (1.0, denom)
+    }
+
+    let ss_res = ss_res_ns.finish()
+    if ss_res == 0.0 {
+        return (1.0, denom)
+    }
+    let ratio_sq = ss_res / denom
+    if !ratio_sq.is_finite() {
+        return r2_weighted_extreme(y_true, y_pred, sample_weight, max_w_idx, any_active_err, force_finite)
+    }
+
+    // Near R² ≈ 0 (`ratio_sq` near 1), avoid `1.0 - ratio_sq` cancellation via `t^2 - e^2 = p * (t + e)`.
+    if ratio_sq >= 0.5 && ratio_sq <= 1.5 {
+        if scale_r > 4.0 * scale_t {
+            return r2_weighted_extreme(y_true, y_pred, sample_weight, max_w_idx, any_active_err, force_finite)
+        }
+        let diff_ns = blearn.core.NeumaierSum.new()
+        for i in 0u64..n {
+            let w = sample_weight[i]
+            if w > 0.0 {
+                let wn = w * inv_w_sum
+                let yt = y_true[i]
+                let yp = y_pred[i]
+                let t = (yt - y_ref) - d_bar
+                let e = yt - yp
+                let p = (yp - y_ref) - d_bar
+                diff_ns.add(wn * p * (t + e))
+            }
+        }
+        let score = (diff_ns.finish() - chan_corr) / denom
+        return (if score == 0.0 { 0.0 } else { score }, denom)
+    }
+    (1.0 - ratio_sq, denom)
 }
 
 /// Weighted R² returning `(score, weighted_denom)`: 2-pass block-pairwise `2 × f64x4` SIMD fast
