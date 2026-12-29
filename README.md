@@ -65,10 +65,6 @@ Results are compared with scikit-learn, NumPy and SciPy on 1,080 random cases. O
 
 ## Known problems
 
-- Weighted MAE, MSE and R² can return 0 when weights or errors are extremely large or small.
-- Averaging MAE or MSE over several outputs can overflow to infinity near the `f64` limit.
-- Variance-weighted R² can be wrong for extremely large targets, or when an output's score is undefined.
-- For matrix inputs, a NaN error can point to the wrong cell.
 - The script that compares results with scikit-learn doesn't notice if some results are missing.
 - R², Pearson and column statistics are much slower in WebAssembly than native.
 
