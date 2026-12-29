@@ -442,6 +442,56 @@ test "weighted MAE, MSE, and R2 handle extreme exponents, subnormals, and mismat
     assert (try mean_squared_error_weighted([std.f64.INFINITY, 1.0], [0.0, 2.0], [0.0, 1.0])) is .Err(.NonFinite { index: 0u64 })
 }
 
+test "multi-output MAE, MSE, VarianceWeighted R2, force_finite=false, and row-major NaN indices" {
+    let zeros = blearn.core.MatView.from_slice(2u64, 2u64, [0.0, 0.0, 0.0, 0.0])?
+
+    // 1. MAE: 2x2 y all 1e308, pred all 0 -> 1e308 (must not overflow to Inf when averaging outputs)
+    let y_mae_big = blearn.core.MatView.from_slice(2u64, 2u64, [1e308, 1e308, 1e308, 1e308])?
+    let mae_m = mean_absolute_error_multi(y_mae_big, zeros, .None)?
+    assert mae_m.is_finite() && approx_eq(mae_m, 1e308, 0.0, 1e-12)
+    let mae_mw = mean_absolute_error_multi(y_mae_big, zeros, .Some([1.0, 1.0]))?
+    assert mae_mw.is_finite() && approx_eq(mae_mw, 1e308, 0.0, 1e-12)
+
+    // 2. MSE: 2x2 y [-1e154, -1e154, 1e154, 1e154], pred all 0 -> 1e308 (rel 1e-12)
+    let y_mse_big = blearn.core.MatView.from_slice(2u64, 2u64, [-1e154, -1e154, 1e154, 1e154])?
+    let mse_m = mean_squared_error_multi(y_mse_big, zeros, .None)?
+    assert mse_m.is_finite() && approx_eq(mse_m, 1e308, 0.0, 1e-12)
+    let mse_mw = mean_squared_error_multi(y_mse_big, zeros, .Some([1e-200, 1e-200]))?
+    assert mse_mw.is_finite() && approx_eq(mse_mw, 1e308, 0.0, 1e-12)
+
+    // 3. VarianceWeighted R2: 2x2 y [-1e154, -5e153, 1e154, 5e153], pred [-1e154, 0, 1e154, 0] -> 0.8
+    let y_vw = blearn.core.MatView.from_slice(2u64, 2u64, [-1e154, -5e153, 1e154, 5e153])?
+    let p_vw = blearn.core.MatView.from_slice(2u64, 2u64, [-1e154, 0.0, 1e154, 0.0])?
+    let r2_vw = r2_score_multi(y_vw, p_vw, .None, .VarianceWeighted, R2Options {})?
+    assert approx_eq(r2_vw, 0.8, 0.0, 1e-12)
+    let r2_vw_w = r2_score_multi(y_vw, p_vw, .Some([1.0, 1.0]), .VarianceWeighted, R2Options {})?
+    assert approx_eq(r2_vw_w, 0.8, 0.0, 1e-12)
+    let r2_vw_wext = r2_score_multi(y_vw, p_vw, .Some([1e-200, 1e-200]), .VarianceWeighted, R2Options {})?
+    assert approx_eq(r2_vw_wext, 0.8, 0.0, 1e-12)
+
+    // 4. VarianceWeighted R2, force_finite=false: y [1,0,1,1], pred [0,0,0,1] -> NaN
+    // Col 0 is constant with non-zero error (-Inf, denom=0); must not be skipped.
+    let y_ff = blearn.core.MatView.from_slice(2u64, 2u64, [1.0, 0.0, 1.0, 1.0])?
+    let p_ff = blearn.core.MatView.from_slice(2u64, 2u64, [0.0, 0.0, 0.0, 1.0])?
+    assert r2_score_multi(y_ff, p_ff, .None, .VarianceWeighted, R2Options { force_finite: false })?.is_nan()
+    assert r2_score_multi(y_ff, p_ff, .Some([1.0, 1.0]), .VarianceWeighted, R2Options { force_finite: false })?.is_nan()
+    // With force_finite=true, sklearn maps col 0 to 0.0 with weight 0 -> 1.0
+    assert approx_eq(r2_score_multi(y_ff, p_ff, .None, .VarianceWeighted, R2Options { force_finite: true })?, 1.0, 1e-12, 1e-12)
+    // Exact constant col 0 with force_finite=false (NaN, denom=0) -> NaN
+    assert r2_score_multi(y_ff, y_ff, .None, .VarianceWeighted, R2Options { force_finite: false })?.is_nan()
+
+    // 5. Matrix NonFinite reports row * cols + col for y_true and y_pred in MAE, MSE, and R2
+    let y_nan = blearn.core.MatView.from_slice(2u64, 2u64, [0.0, 1.0, 2.0, std.f64.NAN])?
+    let y_ok = blearn.core.MatView.from_slice(2u64, 2u64, [0.0, 1.0, 2.0, 3.0])?
+    assert (try mean_absolute_error_multi(y_nan, zeros, .None)) is .Err(.NonFinite { index: 3u64 })
+    assert (try mean_absolute_error_multi(y_nan, zeros, .Some([1.0, 1.0]))) is .Err(.NonFinite { index: 3u64 })
+    assert (try mean_absolute_error_multi(y_ok, y_nan, .None)) is .Err(.NonFinite { index: 3u64 })
+    assert (try mean_squared_error_multi(y_nan, zeros, .None)) is .Err(.NonFinite { index: 3u64 })
+    assert (try mean_squared_error_multi(y_ok, y_nan, .Some([1.0, 1.0]))) is .Err(.NonFinite { index: 3u64 })
+    assert (try r2_score_multi(y_nan, zeros, .None, .UniformAverage, R2Options {})) is .Err(.NonFinite { index: 3u64 })
+    assert (try r2_score_multi(y_ok, y_nan, .Some([1.0, 1.0]), .VarianceWeighted, R2Options {})) is .Err(.NonFinite { index: 3u64 })
+}
+
 test "pairwise summation bounds large-N drift across R2, MSE, MAE, and Pearson" {
     // 100,000 samples with non-dyadic values & fractional weights: exact analytic answers
     // y_true alternates 0.1 / 0.3 (mean = 0.2, var = 0.01)

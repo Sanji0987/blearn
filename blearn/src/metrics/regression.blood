@@ -345,6 +345,65 @@ pub fn validate_sample_weight(sw: [f64], expected_len: u64) -> f64 fails { blear
     scaled_sum * max_w
 }
 
+/// Overflow-safe uniform average across output scores/errors, preserving IEEE-754 `NaN`/`±Inf`.
+priv fn average_outputs(vals: [f64]) -> f64 {
+    let n = vals.len()
+    let s = blearn.core.neumaier_sum(vals)
+    if s.is_finite() {
+        return s / n.to_f64()
+    }
+    let has_pos_inf = false
+    let has_neg_inf = false
+    let has_nz = false
+    let k: i64 = 0i64
+    for v in vals {
+        if v.is_nan() {
+            return std.f64.NAN
+        }
+        if v.is_infinite() {
+            if v > 0.0 { has_pos_inf = true } else { has_neg_inf = true }
+        } else if v != 0.0 {
+            let sv = split_f64(v)
+            if !has_nz || sv.exp > k {
+                k = sv.exp
+                has_nz = true
+            }
+        }
+    }
+    if has_pos_inf && has_neg_inf {
+        return std.f64.NAN
+    }
+    if has_pos_inf {
+        return std.f64.INFINITY
+    }
+    if has_neg_inf {
+        return std.f64.NEG_INFINITY
+    }
+    if !has_nz {
+        return 0.0
+    }
+    let ns = blearn.core.NeumaierSum.new()
+    for v in vals {
+        if v != 0.0 {
+            let sv = split_f64(v)
+            let shift = sv.exp - k
+            if shift >= -1022i64 {
+                ns.add(sv.val * pow2_neg(shift))
+            }
+        }
+    }
+    ldexp_f64(ns.finish() / n.to_f64(), k)
+}
+
+/// Validate `y_true` and `y_pred` matrix finiteness in row-major order (`row * cols + col`).
+priv fn check_multi_finite(
+    y_true: blearn.core.MatView,
+    y_pred: blearn.core.MatView,
+) fails { blearn.core.Error } {
+    blearn.core.check_finite_matrix(y_true)?
+    blearn.core.check_finite_matrix(y_pred)?
+}
+
 /// Apply `force_finite` policy when denominator is zero.
 priv fn r2_zero_denom(ss_res: f64, force_finite: bool) -> f64 {
     if force_finite {
@@ -355,29 +414,29 @@ priv fn r2_zero_denom(ss_res: f64, force_finite: bool) -> f64 {
 }
 
 /// Overflow-, underflow-, and cancellation-safe unweighted R² via reference-point centering,
-/// L-infinity scaling, and Neumaier compensated accumulation. Returns `(score, raw_denom_weight)`.
+/// L-infinity scaling, and Neumaier compensated accumulation. Returns `(score, denom_sv)`.
 priv fn r2_unweighted_scaled(
     y_true: [f64],
     y_pred: [f64],
     force_finite: bool,
-) -> (f64, f64) fails { blearn.core.Error } {
+) -> (f64, ScaledVal) fails { blearn.core.Error } {
     blearn.core.check_finite_slice(y_true)?
     blearn.core.check_finite_slice(y_pred)?
 
     let n = y_true.len()
     let n_f = n.to_f64()
+    let zero_sv = ScaledVal { val: 0.0, exp: 0i64 }
 
     // Exact constant-target check avoids 1-ULP rounding in mean(y_true) creating spurious SS_tot.
     let all_eq_t = true
     let first_t = y_true[0u64]
-    let max_r_raw = 0.0
+    let any_err = false
     for i in 0u64..n {
         if y_true[i] != first_t { all_eq_t = false }
-        let dr = (y_true[i] - y_pred[i]).abs()
-        if dr > max_r_raw { max_r_raw = dr }
+        if y_true[i] != y_pred[i] { any_err = true }
     }
     if all_eq_t {
-        return (r2_zero_denom(max_r_raw, force_finite), 0.0)
+        return (r2_zero_denom(if any_err { 1.0 } else { 0.0 }, force_finite), zero_sv)
     }
 
     let max_t = blearn.core.max_abs_slice(y_true)
@@ -424,7 +483,7 @@ priv fn r2_unweighted_scaled(
     }
 
     if scale_t == 0.0 {
-        return (r2_zero_denom(scale_r, force_finite), 0.0)
+        return (r2_zero_denom(if any_err { 1.0 } else { 0.0 }, force_finite), zero_sv)
     }
 
     let ss_tot_ns = blearn.core.NeumaierSum.new()
@@ -438,12 +497,12 @@ priv fn r2_unweighted_scaled(
     let sum_dev_u = sum_dev_ns.finish()
     let denom_u = ss_tot_u - (sum_dev_u * sum_dev_u) / n_f
     if denom_u <= 0.0 {
-        return (r2_zero_denom(scale_r, force_finite), 0.0)
+        return (r2_zero_denom(if any_err { 1.0 } else { 0.0 }, force_finite), zero_sv)
     }
-    let root_denom = (scale_t * denom_u.sqrt()) / pre
-    let raw_denom = root_denom * root_denom
+    let s_true = scaled_div(split_f64(scale_t), split_f64(pre))
+    let denom_sv = scaled_mul(split_f64(denom_u), scaled_mul(s_true, s_true))
     if scale_r == 0.0 {
-        return (1.0, raw_denom)
+        return (1.0, denom_sv)
     }
 
     let ss_res_ns = blearn.core.NeumaierSum.new()
@@ -467,17 +526,17 @@ priv fn r2_unweighted_scaled(
             let p_u = ((yp - y_ref_s) - d_bar) / scale_t
             diff_ns.add(p_u * (t_u + e_u))
         }
-        return (diff_ns.finish() / denom_u, raw_denom)
+        return (diff_ns.finish() / denom_u, denom_sv)
     }
-    (1.0 - ratio_sq, raw_denom)
+    (1.0 - ratio_sq, denom_sv)
 }
 
-/// Core unweighted R² returning `(score, denom)` with block-pairwise `2 × f64x4` SIMD + scaled fallback.
+/// Core unweighted R² returning `(score, denom_sv)` with block-pairwise `2 × f64x4` SIMD + scaled fallback.
 priv fn r2_unweighted_core(
     y_true: [f64],
     y_pred: [f64],
     force_finite: bool,
-) -> (f64, f64) fails { blearn.core.Error } {
+) -> (f64, ScaledVal) fails { blearn.core.Error } {
     let n = y_true.len()
     if n != y_pred.len() {
         fail .Shape { expected: n, actual: y_pred.len() }
@@ -565,7 +624,7 @@ priv fn r2_unweighted_core(
     {
         let score = 1.0 - ss_res / denom
         if score.abs() > 1e-6 || ss_res == 0.0 {
-            return (score, denom)
+            return (score, split_f64(denom))
         }
     }
     r2_unweighted_scaled(y_true, y_pred, force_finite)?
@@ -573,6 +632,7 @@ priv fn r2_unweighted_core(
 
 /// Extended-exponent weighted R² fallback using [[scaled_weighted_sum]] when weights, targets,
 /// deviations, or errors are extreme enough to risk `f64` overflow or underflow.
+/// Returns `(score, normalized_denom_sv)` where `normalized_denom_sv = denom / W`.
 priv fn r2_weighted_extreme(
     y_true: [f64],
     y_pred: [f64],
@@ -580,7 +640,7 @@ priv fn r2_weighted_extreme(
     max_w_idx: u64,
     any_active_err: bool,
     force_finite: bool,
-) -> (f64, f64) {
+) -> (f64, ScaledVal) {
     let n = y_true.len()
     let zero_sv = ScaledVal { val: 0.0, exp: 0i64 }
 
@@ -625,23 +685,23 @@ priv fn r2_weighted_extreme(
 
     let (ss_tot_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, d_bar, .SqCentered)
     if ss_tot_sv.val <= 0.0 {
-        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
+        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), zero_sv)
     }
     let (sum_dev_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, d_bar, .SignedCentered)
     let chan_corr = scaled_div(scaled_mul(sum_dev_sv, sum_dev_sv), w_sv)
     let denom_sv = scaled_sub(ss_tot_sv, chan_corr)
     if denom_sv.val <= 0.0 {
-        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
+        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), zero_sv)
     }
-    // Normalized variance weight (`denom / W`) so multioutput VarianceWeighted works across extreme weight scales.
-    let raw_denom = scaled_div_f64(denom_sv, w_sv)
+    // Keep normalized variance weight (`denom / W`) as `ScaledVal` until multioutput aggregation.
+    let norm_denom = scaled_div(denom_sv, w_sv)
 
     if !any_active_err {
-        return (1.0, raw_denom)
+        return (1.0, norm_denom)
     }
     let (ss_res_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, 0.0, zero_sv, .SqErr)
     if ss_res_sv.val == 0.0 {
-        return (1.0, raw_denom)
+        return (1.0, norm_denom)
     }
     let ratio_sq = scaled_div_f64(ss_res_sv, denom_sv)
 
@@ -651,9 +711,9 @@ priv fn r2_weighted_extreme(
         let (diff_sv, _) = scaled_weighted_sum(y_true, y_pred, sample_weight, y_ref, d_bar, .DiffSqCentered)
         let num_sv = scaled_sub(diff_sv, chan_corr)
         let score = scaled_div_f64(num_sv, denom_sv)
-        return (if score == 0.0 { 0.0 } else { score }, raw_denom)
+        return (if score == 0.0 { 0.0 } else { score }, norm_denom)
     }
-    (1.0 - ratio_sq, raw_denom)
+    (1.0 - ratio_sq, norm_denom)
 }
 
 /// Overflow-, underflow-, constant-target-, and cancellation-safe weighted R² fallback.
@@ -666,8 +726,9 @@ priv fn r2_weighted_scaled(
     y_pred: [f64],
     sample_weight: [f64],
     force_finite: bool,
-) -> (f64, f64) fails { blearn.core.Error } {
+) -> (f64, ScaledVal) fails { blearn.core.Error } {
     let n = y_true.len()
+    let zero_sv = ScaledVal { val: 0.0, exp: 0i64 }
 
     // Single fused pass: validate finiteness/non-negativity, detect constant active targets,
     // track active weight/value ranges, locate max-weight anchor, and sum weights.
@@ -728,7 +789,7 @@ priv fn r2_weighted_scaled(
         fail .BadOption
     }
     if all_eq_t {
-        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), 0.0)
+        return (r2_zero_denom(if any_active_err { 1.0 } else { 0.0 }, force_finite), zero_sv)
     }
 
     let w_sum = w_sum_ns.finish()
@@ -816,13 +877,14 @@ priv fn r2_weighted_scaled(
     if denom <= 1e-250 || !denom.is_finite() {
         return r2_weighted_extreme(y_true, y_pred, sample_weight, max_w_idx, any_active_err, force_finite)
     }
+    let denom_sv = split_f64(denom)
     if !any_active_err {
-        return (1.0, denom)
+        return (1.0, denom_sv)
     }
 
     let ss_res = ss_res_ns.finish()
     if ss_res == 0.0 {
-        return (1.0, denom)
+        return (1.0, denom_sv)
     }
     let ratio_sq = ss_res / denom
     if !ratio_sq.is_finite() {
@@ -848,19 +910,19 @@ priv fn r2_weighted_scaled(
             }
         }
         let score = (diff_ns.finish() - chan_corr) / denom
-        return (if score == 0.0 { 0.0 } else { score }, denom)
+        return (if score == 0.0 { 0.0 } else { score }, denom_sv)
     }
-    (1.0 - ratio_sq, denom)
+    (1.0 - ratio_sq, denom_sv)
 }
 
-/// Weighted R² returning `(score, weighted_denom)`: 2-pass block-pairwise `2 × f64x4` SIMD fast
+/// Weighted R² returning `(score, normalized_denom_sv)`: 2-pass block-pairwise `2 × f64x4` SIMD fast
 /// path with cold fallback to [[r2_weighted_scaled]] for constant targets, extreme scales, or invalid inputs.
 priv fn r2_weighted_core(
     y_true: [f64],
     y_pred: [f64],
     sample_weight: [f64],
     force_finite: bool,
-) -> (f64, f64) fails { blearn.core.Error } {
+) -> (f64, ScaledVal) fails { blearn.core.Error } {
     let n = y_true.len()
     if n != y_pred.len() {
         fail .Shape { expected: n, actual: y_pred.len() }
@@ -1020,9 +1082,9 @@ priv fn r2_weighted_core(
     {
         let score = 1.0 - ss_res / denom
         if score.abs() > 1e-6 || ss_res == 0.0 {
-            // Return normalized variance weight (`denom / w_sum`) matching `r2_weighted_scaled` so
-            // fast-path and scaled-path columns combine consistently in `VarianceWeighted` multioutput.
-            return (score, denom / w_sum)
+            // Return normalized variance weight (`denom / w_sum`) as `ScaledVal` matching
+            // `r2_weighted_scaled`/`r2_weighted_extreme` for `VarianceWeighted` multioutput.
+            return (score, scaled_div(split_f64(denom), split_f64(w_sum)))
         }
     }
     r2_weighted_scaled(y_true, y_pred, sample_weight, force_finite)?
@@ -1071,7 +1133,7 @@ priv fn r2_multi_eval(
     y_pred: blearn.core.MatView,
     sample_weight: Option<[f64]>,
     opts: R2Options,
-) -> (Vec<f64>, Vec<f64>) fails { blearn.core.Error } {
+) -> (Vec<f64>, Vec<ScaledVal>) fails { blearn.core.Error } {
     blearn.core.check_matrix_shape(y_true)?
     blearn.core.check_matrix_shape(y_pred)?
     if y_true.rows != y_pred.rows {
@@ -1089,13 +1151,21 @@ priv fn r2_multi_eval(
 
     let n_out = y_true.cols
     let scores = Vec.with_capacity<f64>(n_out)
-    let denoms = Vec.with_capacity<f64>(n_out)
+    let denoms = Vec.with_capacity<ScaledVal>(n_out)
     for c in 0u64..n_out {
         let yt_col = y_true.col_to_vec(c)?
         let yp_col = y_pred.col_to_vec(c)?
-        let (s, d) = match sample_weight {
-            .None => r2_unweighted_core(yt_col, yp_col, opts.force_finite)?
-            .Some(sw) => r2_weighted_core(yt_col, yp_col, sw, opts.force_finite)?
+        let (s, d) = try {
+            match sample_weight {
+                .None => r2_unweighted_core(yt_col, yp_col, opts.force_finite)?
+                .Some(sw) => r2_weighted_core(yt_col, yp_col, sw, opts.force_finite)?
+            }
+        } catch {
+            blearn.core.Error.NonFinite { index: _ } => {
+                check_multi_finite(y_true, y_pred)?
+                fail .NonFinite { index: 0u64 }
+            }
+            err => fail err
         }
         scores.push(s)
         denoms.push(d)
@@ -1114,30 +1184,85 @@ pub fn r2_score_multi(
     let (scores, denoms) = r2_multi_eval(y_true, y_pred, sample_weight, opts)?
     let n_out = scores.len()
     match mode {
-        .UniformAverage => blearn.core.neumaier_sum(scores) / n_out.to_f64()
+        .UniformAverage => average_outputs(scores)
         .VarianceWeighted => {
-            let max_d = 0.0
+            let has_pos_denom = false
+            let kw: i64 = 0i64
             for d in denoms {
-                if d > max_d { max_d = d }
+                if d.val > 0.0 {
+                    if !has_pos_denom || d.exp > kw {
+                        kw = d.exp
+                        has_pos_denom = true
+                    }
+                }
             }
-            if max_d <= 0.0 || !max_d.is_finite() {
-                // Matches sklearn: fall back to uniform average when all outputs are constant.
-                blearn.core.neumaier_sum(scores) / n_out.to_f64()
+            if !has_pos_denom {
+                // Matches sklearn: fall back to uniform average when all outputs have zero variance.
+                average_outputs(scores)
             } else {
-                let w_ns = blearn.core.NeumaierSum.new()
-                for d in denoms {
-                    if d > 0.0 {
-                        w_ns.add(d / max_d)
-                    }
-                }
-                let w_sum = w_ns.finish()
-                let acc_ns = blearn.core.NeumaierSum.new()
+                // Do not skip undefined/non-finite outputs because their denominator is 0:
+                // matching NumPy `np.average(scores, weights=denoms)`, `NaN * 0` and `±Inf * 0` are `NaN`.
+                let has_pos_inf = false
+                let has_neg_inf = false
                 for c in 0u64..n_out {
-                    if denoms[c] > 0.0 {
-                        acc_ns.add(scores[c] * ((denoms[c] / max_d) / w_sum))
+                    let s = scores[c]
+                    if s.is_nan() {
+                        return std.f64.NAN
+                    }
+                    if s.is_infinite() {
+                        if denoms[c].val <= 0.0 {
+                            return std.f64.NAN
+                        }
+                        if s > 0.0 { has_pos_inf = true } else { has_neg_inf = true }
                     }
                 }
-                acc_ns.finish()
+                if has_pos_inf && has_neg_inf {
+                    return std.f64.NAN
+                }
+                if has_pos_inf {
+                    return std.f64.INFINITY
+                }
+                if has_neg_inf {
+                    return std.f64.NEG_INFINITY
+                }
+
+                let has_term = false
+                let k: i64 = 0i64
+                for c in 0u64..n_out {
+                    if denoms[c].val > 0.0 && scores[c] != 0.0 {
+                        let sc = split_f64(scores[c])
+                        let t_exp = denoms[c].exp + sc.exp
+                        if !has_term || t_exp > k {
+                            k = t_exp
+                            has_term = true
+                        }
+                    }
+                }
+                if !has_term {
+                    return 0.0
+                }
+                let w_ns = blearn.core.NeumaierSum.new()
+                let s_ns = blearn.core.NeumaierSum.new()
+                for c in 0u64..n_out {
+                    let d = denoms[c]
+                    if d.val > 0.0 {
+                        let w_shift = d.exp - kw
+                        if w_shift >= -1022i64 {
+                            w_ns.add(d.val * pow2_neg(w_shift))
+                        }
+                        let s = scores[c]
+                        if s != 0.0 {
+                            let sc = split_f64(s)
+                            let t_shift = (d.exp + sc.exp) - k
+                            if t_shift >= -1022i64 {
+                                s_ns.add((d.val * sc.val) * pow2_neg(t_shift))
+                            }
+                        }
+                    }
+                }
+                let w_sv = scaled_normalize(w_ns.finish(), kw)
+                let s_sv = scaled_normalize(s_ns.finish(), k)
+                scaled_div_f64(s_sv, w_sv)
             }
         }
     }
@@ -1345,9 +1470,17 @@ pub fn mean_squared_error_multi_raw(
     for c in 0u64..y_true.cols {
         let yt = y_true.col_to_vec(c)?
         let yp = y_pred.col_to_vec(c)?
-        let v = match sample_weight {
-            .None => mean_squared_error(yt, yp)?
-            .Some(sw) => mean_squared_error_weighted(yt, yp, sw)?
+        let v = try {
+            match sample_weight {
+                .None => mean_squared_error(yt, yp)?
+                .Some(sw) => mean_squared_error_weighted(yt, yp, sw)?
+            }
+        } catch {
+            blearn.core.Error.NonFinite { index: _ } => {
+                check_multi_finite(y_true, y_pred)?
+                fail .NonFinite { index: 0u64 }
+            }
+            err => fail err
         }
         out.push(v)
     }
@@ -1361,7 +1494,7 @@ pub fn mean_squared_error_multi(
     sample_weight: Option<[f64]>,
 ) -> f64 fails { blearn.core.Error } {
     let raw = mean_squared_error_multi_raw(y_true, y_pred, sample_weight)?
-    blearn.core.pairwise_sum(raw) / raw.len().to_f64()
+    average_outputs(raw)
 }
 
 /// Mean absolute error (matches `sklearn.metrics.mean_absolute_error`) via block-pairwise SIMD.
@@ -1546,9 +1679,17 @@ pub fn mean_absolute_error_multi_raw(
     for c in 0u64..y_true.cols {
         let yt = y_true.col_to_vec(c)?
         let yp = y_pred.col_to_vec(c)?
-        let v = match sample_weight {
-            .None => mean_absolute_error(yt, yp)?
-            .Some(sw) => mean_absolute_error_weighted(yt, yp, sw)?
+        let v = try {
+            match sample_weight {
+                .None => mean_absolute_error(yt, yp)?
+                .Some(sw) => mean_absolute_error_weighted(yt, yp, sw)?
+            }
+        } catch {
+            blearn.core.Error.NonFinite { index: _ } => {
+                check_multi_finite(y_true, y_pred)?
+                fail .NonFinite { index: 0u64 }
+            }
+            err => fail err
         }
         out.push(v)
     }
@@ -1562,5 +1703,5 @@ pub fn mean_absolute_error_multi(
     sample_weight: Option<[f64]>,
 ) -> f64 fails { blearn.core.Error } {
     let raw = mean_absolute_error_multi_raw(y_true, y_pred, sample_weight)?
-    blearn.core.pairwise_sum(raw) / raw.len().to_f64()
+    average_outputs(raw)
 }
