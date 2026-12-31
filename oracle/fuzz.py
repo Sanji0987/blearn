@@ -358,6 +358,11 @@ for idx in range(mc_iters):
         case('multiclass ROC', (4, k, p2_code, y, s, w), [(f'{mode.upper()} {avg} {wt}', want_v, 0, 1e-11)])
     else:
         case_err('multiclass ROC', f'{mode.upper()} {avg} {wt} rejected', (4, k, p2_code, y, s, w), 'BadOption', ())
+    # Also run the all-options bundle (p2 = 0) on every valid dataset and compare every output with sklearn.
+    want_all = [(f'all OVR {a} {wt}', roc_auc_score(y, s, multi_class='ovr', average=a, sample_weight=sw), 0, 1e-11) for a in ('macro', 'weighted', 'micro')]
+    if sw is None:
+        want_all += [(f'all OVO {a} {wt}', roc_auc_score(y, s, multi_class='ovo', average=a), 0, 1e-11) for a in ('macro', 'weighted')]
+    case('multiclass ROC all', (4, k, 0, y, s, w), want_all)
     combo_counts[('multiclass ROC', mode, avg, wt)] += 1
 
 for _ in range(N):                                                               # correlation
