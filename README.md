@@ -80,7 +80,11 @@ blood test --tag prop --seeds 0:128
 
 uv sync
 .venv/bin/python oracle/diff_verify.py
+oracle/check_all.sh   # everything above, plus the two checks below
 ```
+
+- `oracle/fuzz.py` compares random inputs, including extreme ones, with exact fractions or scikit-learn. It also checks that the WebAssembly builds match native.
+- `oracle/edge.py` tries bad input, odd CSV files, matrix views with gaps, shuffled splits and 5 million rows.
 
 ## License
 

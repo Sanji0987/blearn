@@ -1,0 +1,11 @@
+/// Test-only library that exposes the public `blearn` API to `oracle/fuzz.py` and `oracle/edge.py`.
+Package {
+    name: "blearn_audit"
+    version: "0.1.0"
+    src: "src"
+    entry: "blearn.audit.root"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "blearn" }]
+    ffi: Ffi { symbols: ["bp_*"] }
+}

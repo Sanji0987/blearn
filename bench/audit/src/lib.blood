@@ -1,0 +1,183 @@
+namespace blearn.audit
+
+// One entry point for the whole public API. Returns how many values were written, or 0xFFFFFF00 + error code.
+@export("bp_run")
+pub fn bp_run(op: u32, p1: f64, p2: f64, a: [f64], b: [f64], c: [f64], mut out: [f64]) -> u32 {
+    let r = Vec.new<f64>()
+    let st = try run_op(op,p1,p2,a,b,c,mut r)
+    if st is .Err(e) { return 4294967040u32 + error_code(e) }
+    if r.len() > out.len() { return 0u32 }
+    for i in 0u64..r.len() { out[i] = r[i] }
+    r.len().to_u32()
+}
+
+priv fn error_code(e: blearn.core.Error) -> u32 {
+    match e {
+        .Empty => 1u32
+        .Shape { expected: _, actual: _ } => 2u32
+        .DimensionOverflow => 3u32
+        .NonFinite { index: _ } => 4u32
+        .IndexOutOfBounds { index: _, len: _ } => 5u32
+        .BadOption => 6u32
+        .CsvSyntax { line: _, byte_offset: _ } => 7u32
+        .CsvRagged { line: _, expected_cols: _, actual_cols: _ } => 8u32
+        .CsvCell { line: _, col: _ } => 9u32
+        _ => 10u32
+    }
+}
+
+priv fn put(mut r: Vec<f64>, xs: [f64]) {
+    for x in xs { r.push(x) }
+}
+
+priv fn ints(xs: [f64]) -> Vec<i64> {
+    let o = Vec.with_capacity<i64>(xs.len())
+    for x in xs { o.push(x.to_i64()) }
+    o
+}
+
+priv fn run_op(op: u32, p1: f64, p2: f64, a: [f64], b: [f64], c: [f64], mut r: Vec<f64>) fails { blearn.core.Error } {
+    let sw: Option<[f64]> = if c.len() > 0u64 { .Some(c) } else { .None }
+    let on = blearn.metrics.R2Options {}
+    let off = blearn.metrics.R2Options { force_finite: false }
+    if op == 0u32 {
+        r.push(blearn.core.mean(a)?)
+        r.push(blearn.core.variance(a,p1.to_u64())?)
+        r.push(blearn.core.std_dev(a,p1.to_u64())?)
+        put(mut r,blearn.core.quantiles(a,b)?)
+        for v in blearn.core.argsort_f64(a)? { r.push(v.to_f64()) }
+        put(mut r,blearn.core.rankdata_average(a)?)
+    } else if op == 1u32 {
+        if sw is .Some(w) {
+            r.push(blearn.metrics.mean_absolute_error_weighted(a,b,w)?)
+            r.push(blearn.metrics.mean_squared_error_weighted(a,b,w)?)
+            r.push(blearn.metrics.r2_score_weighted(a,b,w,on)?)
+            r.push(blearn.metrics.r2_score_weighted(a,b,w,off)?)
+        } else {
+            r.push(blearn.metrics.mean_absolute_error(a,b)?)
+            r.push(blearn.metrics.mean_squared_error(a,b)?)
+            r.push(blearn.metrics.r2_score(a,b)?)
+            r.push(blearn.metrics.r2_score_with(a,b,off)?)
+        }
+    } else if op == 2u32 {
+        let k = p1.to_u64()
+        let t = blearn.core.MatView.from_slice(a.len()/k,k,a)?
+        let p = blearn.core.MatView.from_slice(a.len()/k,k,b)?
+        r.push(blearn.metrics.mean_absolute_error_multi(t,p,sw)?)
+        r.push(blearn.metrics.mean_squared_error_multi(t,p,sw)?)
+        r.push(blearn.metrics.r2_score_multi(t,p,sw,.UniformAverage,on)?)
+        r.push(blearn.metrics.r2_score_multi(t,p,sw,.VarianceWeighted,on)?)
+        r.push(blearn.metrics.r2_score_multi(t,p,sw,.UniformAverage,off)?)
+        r.push(blearn.metrics.r2_score_multi(t,p,sw,.VarianceWeighted,off)?)
+        put(mut r,blearn.metrics.mean_absolute_error_multi_raw(t,p,sw)?)
+        put(mut r,blearn.metrics.mean_squared_error_multi_raw(t,p,sw)?)
+        put(mut r,blearn.metrics.r2_score_multi_raw(t,p,sw,on)?)
+        put(mut r,blearn.metrics.r2_score_multi_raw(t,p,sw,off)?)
+    } else if op == 3u32 {
+        let y = ints(a)
+        let auc = if sw is .Some(w) { blearn.metrics.roc_auc_score_weighted(y,b,w)? } else { blearn.metrics.roc_auc_score(y,b)? }
+        r.push(auc)
+        r.push(blearn.metrics.roc_auc_score_partial(y,b,p1,sw)?)
+        let cv = blearn.metrics.roc_curve(y,b,sw)?
+        put(mut r,cv.fpr)
+        put(mut r,cv.tpr)
+        put(mut r,cv.thresholds)
+    } else if op == 4u32 {
+        let y = ints(a)
+        let s = blearn.core.MatView.from_slice(a.len(),p1.to_u64(),b)?
+        r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Macro,sw)?)
+        r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Weighted,sw)?)
+        r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Micro,sw)?)
+        if sw is .None {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Macro,.None)?)
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Weighted,.None)?)
+        }
+    } else if op == 5u32 {
+        r.push(blearn.metrics.pearsonr(a,b)?)
+        r.push(blearn.metrics.spearmanr(a,b)?)
+    } else if op == 6u32 {
+        let y = ints(a)
+        let k = p2.to_u64()
+        let folds = if p1 == 0.0 {
+            blearn.split.KFold { n_splits: k }.split(y.len())?
+        } else if p1 == 1.0 {
+            blearn.split.StratifiedKFold { n_splits: k }.split(y)?
+        } else if p1 == 2.0 {
+            blearn.split.GroupKFold { n_splits: k }.split(y)?
+        } else {
+            blearn.split.LeaveOneGroupOut {}.split(y)?
+        }
+        r.push(folds.len().to_f64())
+        for f in 0u64..folds.len() {
+            r.push(folds[f].train.len().to_f64())
+            r.push(folds[f].val.len().to_f64())
+            for v in folds[f].train { r.push(v.to_f64()) }
+            for v in folds[f].val { r.push(v.to_f64()) }
+        }
+    } else if op == 7u32 {
+        let k = p1.to_u64()
+        let m = blearn.core.Matrix.from_slice(a.len()/k,k,a)?
+        put(mut r,blearn.core.col_means(m.view())?)
+        let (mu,v) = blearn.core.col_means_and_vars(m.view(),p2.to_u64())?
+        put(mut r,mu)
+        put(mut r,v)
+        let t = m.transpose()?
+        put(mut r,t.data)
+        let idx = Vec.with_capacity<u64>(b.len())
+        for x in b { idx.push(x.to_u64()) }
+        let s = m.take_rows(idx)?
+        put(mut r,s.data)
+    } else if op == 8u32 {
+        let bytes = Vec.with_capacity<u8>(a.len())
+        for x in a { bytes.push(x.to_u8()) }
+        let t = blearn.core.parse_csv_bytes(bytes,blearn.core.CsvOptions {})?
+        r.push(t.headers.len().to_f64())
+        r.push(t.data.rows.to_f64())
+        r.push(t.data.cols.to_f64())
+        put(mut r,t.data.data)
+    } else if op == 9u32 {
+        // Same matrix functions through views whose rows have gaps (ld > cols).
+        let k = p1.to_u64()
+        let ld = p2.to_u64()
+        let n = (a.len() + ld - k) / ld
+        let t = blearn.core.MatView.with_ld(n,k,ld,a)?
+        let p = blearn.core.MatView.with_ld(n,k,ld,b)?
+        r.push(blearn.metrics.mean_absolute_error_multi(t,p,sw)?)
+        r.push(blearn.metrics.mean_squared_error_multi(t,p,sw)?)
+        r.push(blearn.metrics.r2_score_multi(t,p,sw,.VarianceWeighted,on)?)
+        let (mu,v) = blearn.core.col_means_and_vars(t,0u64)?
+        put(mut r,blearn.core.col_means(t)?)
+        put(mut r,mu)
+        put(mut r,v)
+        let tr = t.transpose()?
+        put(mut r,tr.data)
+        let rows = Vec.with_capacity<u64>(n)
+        for i in 0u64..n { rows.push(n - 1u64 - i) }
+        let s = t.take_rows(rows)?
+        put(mut r,s.data)
+    } else if op == 10u32 {
+        // Shuffled splitters: b[0] is the seed. Writes the fold number of every sample.
+        let y = ints(a)
+        let k = p2.to_u64()
+        let seed = b[0u64].to_u64()
+        let f = if p1 == 0.0 {
+            blearn.split.KFold { n_splits: k, shuffle: true, seed: seed }.assign(y.len())?
+        } else if p1 == 1.0 {
+            blearn.split.StratifiedKFold { n_splits: k, shuffle: true, seed: seed }.assign(y)?
+        } else {
+            blearn.split.GroupKFold { n_splits: k, shuffle: true, seed: seed }.assign(y)?
+        }
+        for x in f.fold_of { r.push(x.to_f64()) }
+    }
+}
+
+/// Keep-alive anchor so the exported function stays in the `cdylib`.
+@export("bp_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 1u32 {
+        let out = Vec.filled<f64>(64u64, 0.0)
+        let xs: [f64; 2] = [1.0, 2.0]
+        return bp_run(0u32, 0.0, 0.0, xs, xs, xs, mut out)
+    }
+    flag
+}

@@ -1,0 +1,98 @@
+namespace blearn.metrics
+
+// Relations that must hold whatever the right answer is, so no reference implementation is needed.
+
+priv fn rel_close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-10 * (1.0 + b.abs())
+}
+
+@tag("prop")
+test "an integer weight equals repeating the row, and a zero-weight row has no effect" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(6u64, 40u64)
+    let y = Vec.new<f64>()
+    let p = Vec.new<f64>()
+    let w = Vec.new<f64>()
+    let lab = Vec.new<i64>()
+    let y_rep = Vec.new<f64>()
+    let p_rep = Vec.new<f64>()
+    let lab_rep = Vec.new<i64>()
+    for i in 0u64..n {
+        let k = if i < 4u64 { 1u64 } else { t.uint_span(0u64, 3u64) }
+        let yi = if i < 4u64 { i.to_f64() } else { t.int_span(-100i64, 100i64).to_f64() * 0.25 }
+        let pi = yi + t.int_span(-20i64, 20i64).to_f64() * 0.125
+        let li = if i < 4u64 { (i % 2u64).to_i64() } else { t.int_span(0i64, 1i64) }
+        // A row with weight 0 holds a value that would wreck the result if it leaked in.
+        y.push(if k == 0u64 { 1e300 } else { yi })
+        p.push(if k == 0u64 { -1e300 } else { pi })
+        w.push(k.to_f64())
+        lab.push(li)
+        for _ in 0u64..k {
+            y_rep.push(yi)
+            p_rep.push(pi)
+            lab_rep.push(li)
+        }
+    }
+    assert rel_close(mean_absolute_error_weighted(y, p, w)?, mean_absolute_error(y_rep, p_rep)?)
+    assert rel_close(mean_squared_error_weighted(y, p, w)?, mean_squared_error(y_rep, p_rep)?)
+    assert rel_close(r2_score_weighted(y, p, w, R2Options {})?, r2_score(y_rep, p_rep)?)
+    assert rel_close(roc_auc_score_weighted(lab, p, w)?, roc_auc_score(lab_rep, p_rep)?)
+}
+
+@tag("prop")
+test "row order does not change any metric" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(4u64, 64u64)
+    let y = Vec.new<f64>()
+    let p = Vec.new<f64>()
+    let lab = Vec.new<i64>()
+    let order = Vec.new<u64>()
+    for i in 0u64..n {
+        y.push(i.to_f64() * 0.5 + t.int_span(-50i64, 50i64).to_f64())
+        p.push(t.int_span(-50i64, 50i64).to_f64() + (if i == 0u64 { 0.5 } else { 0.0 }))
+        lab.push((i % 2u64).to_i64())
+        order.push(i)
+    }
+    let rng = std.rand.seeded(seed)
+    rng.shuffle(mut order)
+    let y2 = blearn.core.take_slice(y, order)?
+    let p2 = blearn.core.take_slice(p, order)?
+    let lab2 = Vec.new<i64>()
+    for i in order { lab2.push(lab[i]) }
+    assert rel_close(mean_absolute_error(y2, p2)?, mean_absolute_error(y, p)?)
+    assert rel_close(mean_squared_error(y2, p2)?, mean_squared_error(y, p)?)
+    if blearn.core.variance(y, 0u64)? > 0.0 {
+        assert rel_close(r2_score(y2, p2)?, r2_score(y, p)?)
+        assert rel_close(pearsonr(y2, p2)?, pearsonr(y, p)?)
+        assert rel_close(spearmanr(y2, p2)?, spearmanr(y, p)?)
+    }
+    assert rel_close(roc_auc_score(lab2, p2)?, roc_auc_score(lab, p)?)
+}
+
+@tag("prop")
+test "a matrix view with gaps gives the same results as a compact copy" (seed: u64, mut t: std.Tape) {
+    let rows = t.uint_span(2u64, 40u64)
+    let cols = t.uint_span(1u64, 9u64)
+    let ld = cols + t.uint_span(1u64, 4u64)
+    let compact = Vec.new<f64>()
+    let gappy = Vec.new<f64>()
+    for _ in 0u64..rows {
+        for _ in 0u64..cols {
+            let v = t.int_span(-100i64, 100i64).to_f64() * 0.25
+            compact.push(v)
+            gappy.push(v)
+        }
+        for _ in cols..ld { gappy.push(std.f64.NAN) }
+    }
+    let a = blearn.core.MatView.from_slice(rows, cols, compact)?
+    let b = blearn.core.MatView.with_ld(rows, cols, ld, gappy)?
+    let (ma, va) = blearn.core.col_means_and_vars(a, 0u64)?
+    let (mb, vb) = blearn.core.col_means_and_vars(b, 0u64)?
+    let ta = a.transpose()?
+    let tb = b.transpose()?
+    assert ma == mb
+    assert va == vb
+    assert ta.data == tb.data
+    let zeros = Vec.filled<f64>(rows * cols, 0.0)
+    let z = blearn.core.MatView.from_slice(rows, cols, zeros)?
+    assert mean_absolute_error_multi(a, z, .None)? == mean_absolute_error_multi(b, z, .None)?
+    assert mean_squared_error_multi(a, z, .None)? == mean_squared_error_multi(b, z, .None)?
+}
