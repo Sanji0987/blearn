@@ -24,10 +24,13 @@
 Every completed module must pass **all four gate families** before commit:
 
 1. **Gate 1 — Correctness & Differential Parity:**
-   - `blood check` + `blood lint` (`0 findings`).
-   - All native `--release` tests (`blood test --release --skip-tag prop`) passing against pinned Python `scikit-learn`/`NumPy`/`SciPy` fixtures.
-   - VM property tests (`blood test --tag prop --seeds 0:128`, ≥128 seeds per suite).
-   - Expanded live randomized differential verification with scale-aware relative tolerances (`oracle/diff_verify.py`).
+   - `oracle/check_all.sh` must pass before every commit (ending with `ALL CHECKS PASSED`), covering `blood check`, `blood lint` (`0 findings`), `blood test`, `blood test --release --skip-tag prop`, `blood test --tag prop --seeds 0:128` (≥128 seeds per suite), `oracle/diff_verify.py`, native/WASM audit builds, `oracle/fuzz.py`, and `oracle/edge.py`.
+   - Every new feature must be added to `oracle/fuzz.py` and `oracle/edge.py`.
+   - Required edge and metamorphic tests as features land:
+     - `StandardScaler`: nearly constant columns, at averages of `1e-10`, `1` and `1e10`.
+     - `LinearRegression`: duplicate columns, and columns with very different scales.
+     - `LogisticRegression`: data far from `0`.
+     - All models: weight `3` equals repeating a row `3` times, weight `0` equals removing it.
 2. **Gate 2 — Native Performance & Memory:**
    - Shared binary/CSV datasets consumed identically by Blood and Python (`bench/run_all.py`).
    - Strict pre-timing equivalence gate (100% full-output SHA-256 + `NaN`-rejecting `< 1e-10` relative scalar checks + exact 64-bit fold hashes).
