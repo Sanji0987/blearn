@@ -129,6 +129,24 @@ pub fn hash_fold_assignment(a: blearn.split.FoldAssignment) -> u64 {
     h
 }
 
+/// Hash a full materialized split (fold count, then each fold's train len/indices and val len/indices).
+@overflow(wrap)
+pub fn hash_full_split(folds: [blearn.split.Fold]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = fnv_u64(h, folds.len())
+    for f in folds {
+        h = fnv_u64(h, f.train.len())
+        for idx in f.train {
+            h = fnv_u64(h, idx)
+        }
+        h = fnv_u64(h, f.val.len())
+        for idx in f.val {
+            h = fnv_u64(h, idx)
+        }
+    }
+    h
+}
+
 /// Streaming SHA-256 digest (first 8 little-endian bytes as `u64`) over EVERY `f64` element
 /// (canonicalizing `-0.0` to `+0.0`) using a fixed 4 KiB stack buffer (zero heap allocation).
 pub fn sha256_f64_u64(xs: [f64]) -> u64 {

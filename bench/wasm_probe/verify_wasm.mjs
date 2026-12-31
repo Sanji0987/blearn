@@ -147,6 +147,7 @@ const pearVal = e.bp_pearsonr(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len);
 const spearVal = e.bp_spearmanr(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len);
 const gkfAssignHash = u64(e.bp_group_kfold_assign_hash(gBal.ptr, gBal.len, 5));
 const gkfSplitHash = u64(e.bp_group_kfold_split_hash(gBal.ptr, gBal.len, 5));
+const gkfFullSplitHash = u64(e.bp_group_kfold_full_split_hash(gBal.ptr, gBal.len, 5));
 const csvSha256 = u64(e.bp_csv_parse_sha256(csvBuf.ptr, csvBuf.len));
 const cmvCheck = e.bp_col_mean_var_sum(xMat.ptr, xMat.len, 100000, 40);
 const dotMulAddVal = e.bp_dot_simd_mul_add(xCorr.ptr, xCorr.len, yCorr.ptr, yCorr.len);
@@ -183,51 +184,86 @@ const memAfterLeak = e.memory.buffer.byteLength;
 // Free main buffers
 [yRegT, yRegP, yBin, sBin, xCorr, yCorr, gBal, xMat, csvBuf].forEach(freeBuf);
 
-// 4. Native-vs-WASM equivalence check against native benchmark binaries when present
+// 4. Native-vs-WASM equivalence check against native benchmark binaries (mandatory; never skip)
 const nativeCheck = {};
 const nativeBins = ['core_bench', 'metrics_bench', 'split_bench'].map((b) => resolve(ROOT, 'bench/tmp', b));
-if (nativeBins.every((p) => existsSync(p))) {
-  const natS = {};
-  const natH = {};
-  for (const binPath of nativeBins) {
-    const rawJson = execFileSync(binPath, [], { cwd: ROOT, encoding: 'utf8' });
-    const parsed = JSON.parse(rawJson);
-    for (const s of parsed.verify_scalars) natS[s.name] = s.value;
-    // Extract exact 64-bit unsigned integer hashes before JS Number truncation (>2^53).
-    for (const m of rawJson.matchAll(/\{"name":"([^"]+)","hash":(\d+)\}/g)) {
-      natH[m[1]] = m[2];
-    }
+for (const binPath of nativeBins) {
+  if (!existsSync(binPath)) {
+    throw new Error(`Missing native benchmark binary ${binPath}; run bench/run_all.py first`);
   }
-  const pairs = [
-    ['r2_normal', r2Val, natS.r2_normal],
-    ['roc_normal', rocVal, natS.roc_normal],
-    ['pearson_normal', pearVal, natS.pearson_normal],
-    ['spearman_normal', spearVal, natS.spearman_normal],
-    ['cmv_mean_var_check', cmvCheck, natS.cmv_mean_sum + natS.cmv_var_sum],
-  ];
-  for (const [k, wv, nv] of pairs) {
-    if (!Number.isFinite(wv) || !Number.isFinite(nv)) {
-      throw new Error(`Non-finite native-vs-WASM mismatch on ${k}: native=${nv}, wasm=${wv}`);
-    }
-    const absDiff = Math.abs(wv - nv);
-    const relDiff = absDiff / Math.max(1.0, Math.abs(nv));
-    if (relDiff > 1e-12) {
-      throw new Error(`Native-vs-WASM mismatch on ${k}: native=${nv}, wasm=${wv}, rel=${relDiff}`);
-    }
-    nativeCheck[k] = { abs_diff: absDiff, rel_diff: relDiff };
+}
+
+const natS = {};
+const natH = {};
+for (const binPath of nativeBins) {
+  const rawJson = execFileSync(binPath, [], { cwd: ROOT, encoding: 'utf8' });
+  const parsed = JSON.parse(rawJson);
+  for (const s of parsed.verify_scalars) {
+    if (s.name in natS) throw new Error(`Duplicate native scalar ${s.name} in ${binPath}`);
+    natS[s.name] = s.value;
   }
-  if (gkfAssignHash.toString() !== natH.group5_bal_hash) {
-    throw new Error(`Native-vs-WASM hash mismatch on group5_bal_assign: native=${natH.group5_bal_hash}, wasm=${gkfAssignHash}`);
+  // Extract exact 64-bit unsigned integer hashes before JS Number truncation (>2^53).
+  for (const m of rawJson.matchAll(/\{"name":"([^"]+)","hash":(\d+)\}/g)) {
+    if (m[1] in natH) throw new Error(`Duplicate native hash ${m[1]} in ${binPath}`);
+    natH[m[1]] = m[2];
   }
-  if (gkfSplitHash.toString() !== natH.group5_bal_hash) {
-    throw new Error(`Native-vs-WASM hash mismatch on group5_bal_split: native=${natH.group5_bal_hash}, wasm=${gkfSplitHash}`);
+}
+
+const pairs = [
+  ['r2_normal', r2Val, natS.r2_normal],
+  ['roc_normal', rocVal, natS.roc_normal],
+  ['pearson_normal', pearVal, natS.pearson_normal],
+  ['spearman_normal', spearVal, natS.spearman_normal],
+  ['cmv_mean_var_check', cmvCheck, natS.cmv_mean_sum + natS.cmv_var_sum],
+];
+for (const [k, wv, nv] of pairs) {
+  if (!Number.isFinite(wv) || !Number.isFinite(nv)) {
+    throw new Error(`Non-finite native-vs-WASM mismatch on ${k}: native=${nv}, wasm=${wv}`);
   }
-  if (csvSha256.toString() !== natH.csv_plain_sha256) {
-    throw new Error(`Native-vs-WASM SHA-256 mismatch on csv_plain_100kx10: native=${natH.csv_plain_sha256}, wasm=${csvSha256}`);
+  const absDiff = Math.abs(wv - nv);
+  const relDiff = absDiff / Math.max(1.0, Math.abs(nv));
+  if (relDiff > 1e-12) {
+    throw new Error(`Native-vs-WASM mismatch on ${k}: native=${nv}, wasm=${wv}, rel=${relDiff}`);
   }
-  nativeCheck.group5_bal_assign_hash = 'EXACT_MATCH';
-  nativeCheck.group5_bal_split_hash = 'EXACT_MATCH';
-  nativeCheck.csv_plain_full_sha256 = 'EXACT_MATCH';
+  nativeCheck[k] = { abs_diff: absDiff, rel_diff: relDiff };
+}
+
+const hashPairs = [
+  ['group5_bal_assign_hash', gkfAssignHash, 'group5_bal_hash'],
+  ['group5_bal_split_hash', gkfSplitHash, 'group5_bal_hash'],
+  ['group5_bal_full_split_hash', gkfFullSplitHash, 'group5_bal_full_split_hash'],
+  ['csv_plain_full_sha256', csvSha256, 'csv_plain_sha256'],
+];
+for (const [checkName, wasmHash, natKey] of hashPairs) {
+  if (!(natKey in natH)) {
+    throw new Error(`Missing native hash ${natKey} required for ${checkName}`);
+  }
+  if (wasmHash.toString() !== natH[natKey]) {
+    throw new Error(`Native-vs-WASM hash mismatch on ${checkName}: native=${natH[natKey]}, wasm=${wasmHash}`);
+  }
+  nativeCheck[checkName] = 'EXACT_MATCH';
+}
+
+const expectedNativeChecks = [
+  'r2_normal',
+  'roc_normal',
+  'pearson_normal',
+  'spearman_normal',
+  'cmv_mean_var_check',
+  'group5_bal_assign_hash',
+  'group5_bal_split_hash',
+  'group5_bal_full_split_hash',
+  'csv_plain_full_sha256',
+];
+for (const key of expectedNativeChecks) {
+  if (!(key in nativeCheck)) {
+    throw new Error(`Expected native-vs-WASM comparison was not performed: ${key}`);
+  }
+}
+if (Object.keys(nativeCheck).length !== expectedNativeChecks.length) {
+  throw new Error(
+    `Native-vs-WASM comparison count mismatch: got ${Object.keys(nativeCheck).length}, expected ${expectedNativeChecks.length}`,
+  );
 }
 
 console.log(JSON.stringify({

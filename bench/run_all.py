@@ -23,24 +23,117 @@ def stats(trials):
     }
 
 
+class VerifyError(ValueError):
+    """Raised when benchmark report structure or equivalence verification fails (never stripped by python -O)."""
+
+
+REQUIRED_CHECKS = {
+    "core": {
+        "scalars": {"cmv_mean_sum", "cmv_var_sum"},
+        "hashes": {
+            "take_rows_sha256",
+            "take_rows_into_sha256",
+            "transpose_sha256",
+            "rank_normal_sha256",
+            "rank_ties_sha256",
+            "rank_sorted_sha256",
+            "rank_reversed_sha256",
+            "csv_plain_sha256",
+            "csv_quoted_sha256",
+        },
+    },
+    "metrics": {
+        "scalars": {
+            "r2_normal",
+            "r2_weighted",
+            "roc_normal",
+            "roc_heavy_ties",
+            "roc_weighted",
+            "roc_mc_ovr",
+            "pearson_normal",
+            "pearson_1e100",
+            "spearman_normal",
+            "spearman_ties",
+        },
+        "hashes": set(),
+    },
+    "split": {
+        "scalars": set(),
+        "hashes": {
+            "kfold5_hash",
+            "stratified5_hash",
+            "group5_bal_hash",
+            "group5_bal_full_split_hash",
+            "group5_zipf_hash",
+            "logo20_hash",
+        },
+    },
+}
+
+
+def unique_map(items, value_key: str, label: str) -> dict:
+    if not isinstance(items, list):
+        raise VerifyError(f"Expected list for {label}, got {type(items).__name__}")
+    out = {}
+    for item in items:
+        if not isinstance(item, dict) or "name" not in item or value_key not in item:
+            raise VerifyError(f"Malformed entry in {label}: {item!r}")
+        name = item["name"]
+        if name in out:
+            raise VerifyError(f"DUPLICATE NAME in {label}: {name!r}")
+        out[name] = item[value_key]
+    return out
+
+
 def verify_reports(b_rep, p_rep):
-    b_sc = {x["name"]: x["value"] for x in b_rep["verify_scalars"]}
-    p_sc = {x["name"]: x["value"] for x in p_rep["verify_scalars"]}
-    assert set(b_sc.keys()) == set(p_sc.keys()), f"scalar key mismatch: {b_sc.keys()} vs {p_sc.keys()}"
-    for k in b_sc:
+    if not isinstance(b_rep, dict) or not isinstance(p_rep, dict):
+        raise VerifyError("Reports must be dicts")
+    suite = b_rep.get("suite")
+    p_suite = p_rep.get("suite")
+    if suite != p_suite or suite not in REQUIRED_CHECKS:
+        raise VerifyError(f"Invalid or mismatched suite: blood={suite!r}, python={p_suite!r}")
+
+    for side, rep in (("blood", b_rep), ("python", p_rep)):
+        for field in ("verify_scalars", "verify_hashes", "workloads"):
+            if field not in rep:
+                raise VerifyError(f"Missing required field {field!r} in {side} {suite} report")
+
+    b_sc = unique_map(b_rep["verify_scalars"], "value", f"blood.{suite}.verify_scalars")
+    p_sc = unique_map(p_rep["verify_scalars"], "value", f"python.{suite}.verify_scalars")
+    b_hs = unique_map(b_rep["verify_hashes"], "hash", f"blood.{suite}.verify_hashes")
+    p_hs = unique_map(p_rep["verify_hashes"], "hash", f"python.{suite}.verify_hashes")
+    b_wl = unique_map(b_rep["workloads"], "trials_ms", f"blood.{suite}.workloads")
+    p_wl = unique_map(p_rep["workloads"], "trials_ms", f"python.{suite}.workloads")
+
+    req_scalars = REQUIRED_CHECKS[suite]["scalars"]
+    req_hashes = REQUIRED_CHECKS[suite]["hashes"]
+    if set(b_sc.keys()) != req_scalars:
+        raise VerifyError(f"blood.{suite} scalar keys mismatch: got {sorted(b_sc)}, expected {sorted(req_scalars)}")
+    if set(p_sc.keys()) != req_scalars:
+        raise VerifyError(f"python.{suite} scalar keys mismatch: got {sorted(p_sc)}, expected {sorted(req_scalars)}")
+    if set(b_hs.keys()) != req_hashes:
+        raise VerifyError(f"blood.{suite} hash keys mismatch: got {sorted(b_hs)}, expected {sorted(req_hashes)}")
+    if set(p_hs.keys()) != req_hashes:
+        raise VerifyError(f"python.{suite} hash keys mismatch: got {sorted(p_hs)}, expected {sorted(req_hashes)}")
+
+    for side, wl_map in (("blood", b_wl), ("python", p_wl)):
+        if len(wl_map) == 0:
+            raise VerifyError(f"Empty workloads list in {side}.{suite} report")
+        for wname, trials in wl_map.items():
+            if not isinstance(trials, list) or len(trials) == 0:
+                raise VerifyError(f"Workload {side}.{suite}.{wname} has no trials")
+
+    for k in sorted(req_scalars):
         bv, pv = b_sc[k], p_sc[k]
         # Reject NaN/Inf explicitly (IEEE-754 comparisons with NaN evaluate False and would bypass).
         if not (isinstance(bv, (int, float)) and isinstance(pv, (int, float)) and math.isfinite(bv) and math.isfinite(pv)):
-            raise AssertionError(f"NON-FINITE EQUIVALENCE FAILURE on {b_rep['suite']}.{k}: blood={bv} vs python={pv}")
+            raise VerifyError(f"NON-FINITE EQUIVALENCE FAILURE on {suite}.{k}: blood={bv} vs python={pv}")
         if abs(bv - pv) > 1e-12 + 1e-10 * abs(pv):
-            raise AssertionError(f"EQUIVALENCE FAILED on {b_rep['suite']}.{k}: blood={bv} vs python={pv}")
+            raise VerifyError(f"EQUIVALENCE FAILED on {suite}.{k}: blood={bv} vs python={pv}")
 
-    b_hs = {x["name"]: x["hash"] for x in b_rep["verify_hashes"]}
-    p_hs = {x["name"]: x["hash"] for x in p_rep["verify_hashes"]}
-    assert set(b_hs.keys()) == set(p_hs.keys()), f"hash key mismatch: {b_hs.keys()} vs {p_hs.keys()}"
-    for k in b_hs:
+    for k in sorted(req_hashes):
         if b_hs[k] != p_hs[k]:
-            raise AssertionError(f"HASH EQUIVALENCE FAILED on {b_rep['suite']}.{k}: blood={b_hs[k]} vs python={p_hs[k]}")
+            raise VerifyError(f"HASH EQUIVALENCE FAILED on {suite}.{k}: blood={b_hs[k]} vs python={p_hs[k]}")
 
 
 def cpu_info():

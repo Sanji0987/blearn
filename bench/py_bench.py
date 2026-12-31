@@ -39,6 +39,23 @@ def fnv_fold_assignment(n_splits: int, splits, n: int) -> int:
     return h
 
 
+def fnv_full_split(splits) -> int:
+    h = 0xCBF29CE484222325
+    mask = (1 << 64) - 1
+    p = 0x100000001B3
+    h = ((h ^ len(splits)) * p) & mask
+    for tr, te in splits:
+        tr_list = tr.tolist()
+        h = ((h ^ len(tr_list)) * p) & mask
+        for idx in tr_list:
+            h = ((h ^ int(idx)) * p) & mask
+        te_list = te.tolist()
+        h = ((h ^ len(te_list)) * p) & mask
+        for idx in te_list:
+            h = ((h ^ int(idx)) * p) & mask
+    return h
+
+
 def sum_weighted_f64(arr: np.ndarray) -> float:
     flat = np.asarray(arr, dtype=np.float64).ravel()
     weights = ((np.arange(len(flat), dtype=np.uint64) % 17) + 1).astype(np.float64) * 0.125
@@ -231,13 +248,16 @@ def run_split(data_dir: Path, warmups: int, runs: int):
     setup_ms = (time.perf_counter() - t0) * 1000.0
     after_load_rss = read_vm_hwm_kb()
 
+    g_bal_splits = list(GroupKFold(5).split(X_dummy, groups=g_bal))
     verify_hashes = [
         {"name": "kfold5_hash", "hash": fnv_fold_assignment(5, list(KFold(5).split(X_dummy)), n)},
         {"name": "stratified5_hash", "hash": fnv_fold_assignment(5, list(StratifiedKFold(5).split(X_dummy, y_strat)), n)},
-        {"name": "group5_bal_hash", "hash": fnv_fold_assignment(5, list(GroupKFold(5).split(X_dummy, groups=g_bal)), n)},
+        {"name": "group5_bal_hash", "hash": fnv_fold_assignment(5, g_bal_splits, n)},
+        {"name": "group5_bal_full_split_hash", "hash": fnv_full_split(g_bal_splits)},
         {"name": "group5_zipf_hash", "hash": fnv_fold_assignment(5, list(GroupKFold(5).split(X_dummy, groups=g_zipf)), n)},
         {"name": "logo20_hash", "hash": fnv_fold_assignment(20, list(LeaveOneGroupOut().split(X_dummy, groups=g_logo)), n)},
     ]
+    del g_bal_splits
 
     workloads = [
         {"name": "kfold5_split_100k", "trials_ms": bench_trials(lambda: list(KFold(5).split(X_dummy)), warmups, runs)},

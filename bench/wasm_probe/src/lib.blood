@@ -87,6 +87,25 @@ priv fn group_kfold_split_hash_inner(groups: [i64], n_splits: u64) -> u64 fails 
     h
 }
 
+/// Full GroupKFold.split hash covering every fold's training length/indices and validation length/indices.
+@overflow(wrap)
+priv fn group_kfold_full_split_hash_inner(groups: [i64], n_splits: u64) -> u64 fails { blearn.core.Error } {
+    let folds = blearn.split.GroupKFold { n_splits }.split(groups)?
+    let h: u64 = 0xcbf29ce484222325u64
+    h = fnv_u64(h, folds.len())
+    for f in folds {
+        h = fnv_u64(h, f.train.len())
+        for idx in f.train {
+            h = fnv_u64(h, idx)
+        }
+        h = fnv_u64(h, f.val.len())
+        for idx in f.val {
+            h = fnv_u64(h, idx)
+        }
+    }
+    h
+}
+
 priv fn blas_ddot_inner(x: [f64], y: [f64]) -> f64 fails { blas.Error } {
     provide { blas.Ref } {
         blas.Blas.ddot(x.len(), x, 1u64, y, 1u64)?
@@ -150,6 +169,11 @@ pub fn bp_group_kfold_assign_hash(groups: [i64], n_splits: u32) -> u64 {
 @export("bp_group_kfold_split_hash")
 pub fn bp_group_kfold_split_hash(groups: [i64], n_splits: u32) -> u64 {
     group_kfold_split_hash_inner(groups, n_splits.to_u64()) ?? std.u64.MAX
+}
+
+@export("bp_group_kfold_full_split_hash")
+pub fn bp_group_kfold_full_split_hash(groups: [i64], n_splits: u32) -> u64 {
+    group_kfold_full_split_hash_inner(groups, n_splits.to_u64()) ?? std.u64.MAX
 }
 
 @export("bp_group_kfold_split_timing")
@@ -218,6 +242,7 @@ pub fn root(flag: u32) -> u32 {
         let _ = bp_csv_parse_timing(csv_b)
         let _ = bp_group_kfold_assign_hash(i2, 2u32)
         let _ = bp_group_kfold_split_hash(i2, 2u32)
+        let _ = bp_group_kfold_full_split_hash(i2, 2u32)
         let _ = bp_group_kfold_split_timing(i2, 2u32)
         let _ = bp_blas_ddot(f2, f2)
         let _ = bp_dot_simd_mul_add(f2, f2)

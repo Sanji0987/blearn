@@ -87,6 +87,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { blearn.core.Error, std
         name: "group5_bal_hash",
         hash: bench.io.hash_fold_assignment(blearn.split.GroupKFold { n_splits: 5u64 }.assign(g_bal)?),
     })
+    {
+        let full_folds = blearn.split.GroupKFold { n_splits: 5u64 }.split(g_bal)?
+        verify_hashes.push(bench.io.VerifyHash {
+            name: "group5_bal_full_split_hash",
+            hash: bench.io.hash_full_split(full_folds),
+        })
+    }
     let t_gb_fill = Vec.with_capacity<f64>(runs)
     for r in 0u64..(warmups + runs) {
         let t0 = std.perf.now_ns()
