@@ -526,7 +526,7 @@ priv fn r2_unweighted_scaled(
             let p_u = ((yp - y_ref_s) - d_bar) / scale_t
             diff_ns.add(p_u * (t_u + e_u))
         }
-        return (diff_ns.finish() / denom_u, denom_sv)
+        return ((diff_ns.finish() - (sum_dev_u * sum_dev_u) / n_f) / denom_u, denom_sv)
     }
     (1.0 - ratio_sq, denom_sv)
 }
