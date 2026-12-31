@@ -2,8 +2,9 @@
 """Independent check of blearn's public API. Usage: fuzz.py <dir with native.so o3.wasm oz.wasm> [cases per group] [seed]
 
 Expected values come from exact fractions where possible (mean, variance, MAE, MSE, R2, Pearson, ROC curve and AUC),
-otherwise from sklearn/NumPy/SciPy. Output lengths are always checked. Both WASM builds must match native bit for bit."""
-import ctypes as ct, math, random, subprocess, sys
+otherwise from sklearn/NumPy/SciPy. Output lengths, error details, and all option combinations are checked.
+Every native and WASM call has a timeout (reporting HANG and leaving no process behind). Both WASM builds must match native bit for bit."""
+import atexit, ctypes as ct, math, os, pickle, random, select, signal, struct, subprocess, sys, time
 from decimal import Decimal, localcontext
 from fractions import Fraction as F
 from pathlib import Path
@@ -15,15 +16,175 @@ from sklearn.model_selection import GroupKFold, KFold, LeaveOneGroupOut, Stratif
 D = Path(sys.argv[1]).resolve(); N = int(sys.argv[2]) if len(sys.argv) > 2 else 1500; SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 HERE = Path(__file__).resolve().parent
 rng = random.Random(SEED); nr = np.random.default_rng(SEED); inf, nan = math.inf, math.nan
-ct.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE off: no system crash report if a broken build crashes
-lib = ct.CDLL(str(D / 'native.so')); lib.bp_run.restype = ct.c_uint32
-CAP = 1 << 16; OUT = np.empty(CAP)
-def V(a): return ct.c_void_p(a.ctypes.data), ct.c_size_t(a.size)
+CAP = 1 << 16
+CALL_TIMEOUT = 5.0
+WASM_TIMEOUT = 60.0
+ERR = {
+    1: 'Empty', 2: 'Shape', 3: 'DimensionOverflow', 4: 'NonFinite', 5: 'IndexOutOfBounds',
+    6: 'BadOption', 7: 'Singular', 8: 'NotConverged', 9: 'CsvSyntax', 10: 'CsvRagged', 11: 'CsvCell',
+}
+
+
+def write_all(fd: int, data: bytes):
+    mv = memoryview(data)
+    off = 0
+    while off < len(data):
+        off += os.write(fd, mv[off:])
+
+
+def recv_exact(fd: int, n: int, deadline: float):
+    buf = bytearray()
+    while len(buf) < n:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        rlist, _, _ = select.select([fd], [], [], rem)
+        if not rlist:
+            return None
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            return b''
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class NativeWorker:
+    """Persistent forked worker with per-call timeout so hanging or crashing calls never stall or leak processes."""
+    def __init__(self, so_path: str):
+        self.so_path = so_path
+        self.pid = None
+        self.req_wr = None
+        self.rep_rd = None
+        atexit.register(self.close)
+
+    def _start(self):
+        req_rd, req_wr = os.pipe()
+        rep_rd, rep_wr = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.setpgrp()
+            ct.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE off
+            os.close(req_wr); os.close(rep_rd)
+            lib = ct.CDLL(self.so_path); lib.bp_run.restype = ct.c_uint32
+            out = np.empty(CAP, dtype=np.float64)
+            v = lambda arr: (ct.c_void_p(arr.ctypes.data), ct.c_size_t(arr.size))
+            try:
+                while True:
+                    hdr = bytearray()
+                    while len(hdr) < 4:
+                        ch = os.read(req_rd, 4 - len(hdr))
+                        if not ch:
+                            os._exit(0)
+                        hdr.extend(ch)
+                    sz = struct.unpack('<I', hdr)[0]
+                    body = bytearray()
+                    while len(body) < sz:
+                        ch = os.read(req_rd, sz - len(body))
+                        if not ch:
+                            os._exit(0)
+                        body.extend(ch)
+                    op, p1, p2, a, b, c = pickle.loads(body)
+                    n = lib.bp_run(ct.c_uint32(op), ct.c_double(p1), ct.c_double(p2), *v(a), *v(b), *v(c), *v(out))
+                    if n >= 0xFFFFFF00:
+                        code = int(n - 0xFFFFFF00)
+                        nf = int(out[0])
+                        res = ('ERR', code, tuple(int(x) for x in out[1:1 + nf]))
+                    else:
+                        if n > CAP:
+                            n = 0
+                        res = out[:n].copy()
+                    payload = pickle.dumps(res, protocol=pickle.HIGHEST_PROTOCOL)
+                    write_all(rep_wr, struct.pack('<I', len(payload)) + payload)
+            except BaseException:
+                os._exit(1)
+        os.close(req_rd); os.close(rep_wr)
+        self.pid = pid; self.req_wr = req_wr; self.rep_rd = rep_rd
+
+    def _kill_and_reap(self):
+        if self.pid is not None:
+            try:
+                os.killpg(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(self.pid, 0)
+            except ChildProcessError:
+                pass
+            self.pid = None
+        for fd in (self.req_wr, self.rep_rd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.req_wr = None; self.rep_rd = None
+
+    def close(self):
+        if self.pid is not None:
+            if self.req_wr is not None:
+                try:
+                    os.close(self.req_wr)
+                except OSError:
+                    pass
+                self.req_wr = None
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                wp, _ = os.waitpid(self.pid, os.WNOHANG)
+                if wp == self.pid:
+                    self.pid = None
+                    break
+                time.sleep(0.01)
+            self._kill_and_reap()
+
+    def call(self, op, p1, p2, a, b, c, timeout=CALL_TIMEOUT):
+        if self.pid is None:
+            self._start()
+        payload = pickle.dumps((op, p1, p2, a, b, c), protocol=pickle.HIGHEST_PROTOCOL)
+        try:
+            write_all(self.req_wr, struct.pack('<I', len(payload)) + payload)
+        except BrokenPipeError:
+            self._kill_and_reap()
+            return 'CRASH'
+        deadline = time.monotonic() + timeout
+        hdr = recv_exact(self.rep_rd, 4, deadline)
+        if hdr is None:
+            self._kill_and_reap()
+            return 'HANG'
+        if hdr == b'':
+            self._kill_and_reap()
+            return 'CRASH'
+        sz = struct.unpack('<I', hdr)[0]
+        body = recv_exact(self.rep_rd, sz, deadline)
+        if body is None:
+            self._kill_and_reap()
+            return 'HANG'
+        if body == b'':
+            self._kill_and_reap()
+            return 'CRASH'
+        return pickle.loads(body)
+
+
+worker = NativeWorker(str(D / 'native.so'))
+hang_by_op = {}
+
+
 def run(op, p1, p2, a, b, c):
-    a, b, c = (np.array(x, dtype=np.float64).ravel() for x in (a, b, c))       # kept alive until the call returns
-    n = lib.bp_run(ct.c_uint32(op), ct.c_double(p1), ct.c_double(p2), *V(a), *V(b), *V(c), *V(OUT))
-    if n > CAP: n = 0                                                          # an error where a result was expected
-    return np.concatenate([[op, p1, p2, a.size, b.size, c.size], a, b, c]), OUT[:n].copy()
+    a, b, c = (np.array(x, dtype=np.float64).ravel() for x in (a, b, c))
+    enc = np.concatenate([[op, p1, p2, a.size, b.size, c.size], a, b, c])
+    if hang_by_op.get(op, 0) >= 2:
+        return enc, 'HANG'
+    res = worker.call(op, p1, p2, a, b, c)
+    if isinstance(res, str) and res == 'HANG':
+        hang_by_op[op] = hang_by_op.get(op, 0) + 1
+    return enc, res
+
+
+def encode_native_res(res):
+    if isinstance(res, tuple) and res and res[0] == 'ERR':
+        _, code, fields = res
+        return np.array([-float(code), float(len(fields)), *(float(f) for f in fields)], dtype=np.float64)
+    return np.concatenate([[float(len(res))], res])
+
 
 def fp(x):
     if isinstance(x, float): return x
@@ -59,10 +220,29 @@ def record(name, ok, got, want, info=''):
         wrong[name] = wrong.get(name, 0) + 1; first.setdefault(name, (got, want, info))
 def case(group, args, want):
     """want: list of (name, value, rel, abs)"""
-    c, g = run(*args); blob.append(c); native.append(np.concatenate([[len(g)], g]))
+    c, g = run(*args)
+    if isinstance(g, str):
+        record(group + ' status', False, g, 'ok', args[:3])
+        return
+    blob.append(c); native.append(encode_native_res(g))
+    if isinstance(g, tuple) and g[0] == 'ERR':
+        record(group + ' output length', False, (ERR.get(g[1], g[1]), g[2]), len(want), args[:3])
+        return
     record(group + ' output length', len(g) == len(want), len(g), len(want), args[:3])
     if len(g) == len(want):
         for x, (nm, w, rel, ab) in zip(g, want): record(f'{group} {nm}', same(float(x), float(w), rel, ab), float(x), float(w), (args[0], args[1], args[2], *[np.ravel(z)[:4].tolist() for z in args[3:]]))
+
+
+def case_err(group, name, args, want_err_name, want_fields=()):
+    c, g = run(*args)
+    if isinstance(g, str):
+        record(f'{group} {name}', False, g, (want_err_name, want_fields), args[:3])
+        return
+    blob.append(c); native.append(encode_native_res(g))
+    ok = isinstance(g, tuple) and g[0] == 'ERR' and ERR.get(g[1]) == want_err_name and g[2] == want_fields
+    got_desc = (ERR.get(g[1], g[1]), g[2]) if isinstance(g, tuple) and g[0] == 'ERR' else ('OK', len(g))
+    record(f'{group} {name}', ok, got_desc, (want_err_name, want_fields), args[:3])
+
 
 def values(n):
     k = rng.choice(['plain', 'ties', 'offset', 'tiny', 'huge', 'mixed', 'const', 'subnormal'])
@@ -75,8 +255,8 @@ def values(n):
     if k == 'const': x = np.full(n, x[0])
     if k == 'subnormal': x = nr.integers(-9, 10, n) * 5e-324
     return k, x
-def weights(n):
-    k = rng.choice(['none', 'plain', 'zeros', 'wide', 'extreme'])
+def weights(n, force=None):
+    k = force if force is not None else rng.choice(['none', 'plain', 'zeros', 'wide', 'extreme'])
     if k == 'none': return np.empty(0)
     w = {'plain': nr.uniform(.1, 5, n), 'zeros': nr.uniform(.1, 5, n) * (nr.random(n) > .3), 'wide': 10**nr.uniform(-3, 3, n), 'extreme': 10**nr.uniform(-150, 150, n)}[k]
     if (w > 0).sum() < 2: w[:2] = 1.
@@ -97,18 +277,38 @@ for _ in range(N):                                                              
     if k == 'subnormal' and rng.random() < .5: p = np.zeros(n); w = np.empty(0)     # score near 0 with an unrepresentable mean
     c = reg(t, p, w if w.size else np.ones(n))
     case('regression ' + ('weighted' if w.size else 'unweighted'), (1, 0, 0, t, p, w), [('MAE', fp(c[0]), 1e-11, 0), ('MSE', fp(c[1]), 1e-10, 0)] + [('R2' + ('' if f else ' raw'), fp(r2(c, f)), 1e-9, 1e-9) for f in (1, 0)])
-for _ in range(N):                                                               # multi-output regression
+
+# Multi-output regression: cover EVERY MultiOutput mode x weights/no weights (and R2 force_finite on/off)
+REQUIRED_MO_COMBOS = (
+    [('MAE', m, None, wt) for m in ('uniform', 'raw') for wt in ('unweighted', 'weighted')]
+    + [('MSE', m, None, wt) for m in ('uniform', 'raw') for wt in ('unweighted', 'weighted')]
+    + [('R2', m, ff, wt) for m in ('uniform', 'variance_weighted', 'raw') for ff in (True, False) for wt in ('unweighted', 'weighted')]
+)
+combo_counts = {('multi-output', *c): 0 for c in REQUIRED_MO_COMBOS}
+mo_iters = max(N, 4)
+for idx in range(mo_iters):
     n = rng.choice([2, 3, 5, 9, 33]); m = rng.choice([1, 2, 3, 5]); T = np.empty((n, m)); P = T.copy(); sc = rng.choice([2, 150])
     for j in range(m):
         s = 10**rng.uniform(-sc, sc); T[:, j] = nr.normal(size=n) * s
-        if rng.random() < .15: T[:, j] = T[0, j]
+        if (idx < 4 and j == 0) or rng.random() < .15: T[:, j] = T[0, j]
         P[:, j] = T[:, j] + nr.normal(size=n) * s * rng.choice([0, .5]) if rng.random() < .85 else T[:, j].mean()
-    w = weights(n); cs = [reg(T[:, j], P[:, j], w if w.size else np.ones(n)) for j in range(m)]
+    if idx in (0, 2): w = weights(n, force='none')
+    elif idx in (1, 3): w = weights(n, force=rng.choice(['plain', 'zeros', 'wide', 'extreme']))
+    else: w = weights(n)
+    wt_tag = 'weighted' if w.size else 'unweighted'
+    cs = [reg(T[:, j], P[:, j], w if w.size else np.ones(n)) for j in range(m)]
     want = [('MAE', fp(sum(c[0] for c in cs) / m), 1e-11, 0), ('MSE', fp(sum(c[1] for c in cs) / m), 1e-10, 0)]
     want += [('R2 ' + nm, fp(combine(cs, f, v)), 1e-9, 1e-9) for nm, f, v in [('uniform', 1, 0), ('variance-weighted', 1, 1), ('uniform raw', 0, 0), ('variance-weighted raw', 0, 1)]]
     want += [('MAE per output', fp(c[0]), 1e-11, 0) for c in cs] + [('MSE per output', fp(c[1]), 1e-10, 0) for c in cs]
     want += [('R2 per output', fp(r2(c, f)), 1e-9, 1e-9) for f in (1, 0) for c in cs]
-    case('multi-output', (2, m, 0, T, P, w), want)
+    case(f'multi-output {wt_tag}', (2, m, 0, T, P, w), want)
+    for metric in ('MAE', 'MSE'):
+        for mode in ('uniform', 'raw'):
+            combo_counts[('multi-output', metric, mode, None, wt_tag)] += 1
+    for mode in ('uniform', 'variance_weighted', 'raw'):
+        for ff in (True, False):
+            combo_counts[('multi-output', 'R2', mode, ff, wt_tag)] += 1
+
 for _ in range(N):                                                               # ROC curve, AUC, partial AUC
     n = max(4, size()); lo = rng.randint(-50, 50); hi = lo + rng.randint(1, 50); y = nr.choice([lo, hi], n); y[:2] = lo, hi
     s = np.round(nr.uniform(-2, 2, n), 1) if rng.random() < .5 else nr.normal(size=n); w = weights(n)
@@ -124,12 +324,42 @@ for _ in range(N):                                                              
     pa = F(1, 2) * (1 + (area(cut) - M * M / 2) / (M - M * M / 2))
     want = [('AUC', fp(area(pts)), 0, 1e-12), ('partial AUC', fp(pa), 0, 1e-10)] + [('curve fpr', fp(q[0]), 0, 1e-12) for q in pts] + [('curve tpr', fp(q[1]), 0, 1e-12) for q in pts] + [('curve threshold', v, 0, 0) for v in th]
     case('ROC', (3, mf, 0, y, s, w), want)
-for _ in range(N // 5):                                                          # multiclass ROC AUC
-    k = rng.randint(3, 5); n = rng.randint(4 * k, 80); cl = np.sort(nr.choice(np.arange(-30, 30), k, replace=False)); y = np.concatenate([cl, nr.choice(cl, n - k)]); nr.shuffle(y)
-    s = np.exp(nr.normal(size=(n, k))); s /= s.sum(1, keepdims=True); w = nr.uniform(.1, 3, n) if rng.random() < .5 else np.empty(0); sw = w if w.size else None
-    want = [('OvR ' + a, roc_auc_score(y, s, multi_class='ovr', average=a, sample_weight=sw), 0, 1e-11) for a in ('macro', 'weighted', 'micro')]
-    if sw is None: want += [('OvO ' + a, roc_auc_score(y, s, multi_class='ovo', average=a), 0, 1e-11) for a in ('macro', 'weighted')]
-    case('multiclass ROC', (4, k, 0, y, s, w), want)
+
+# Multiclass ROC AUC: cover EVERY mode x average x weights/no weights (12 combinations: 8 valid + 4 rejected)
+MC_COMBOS = [
+    ('ovr', 'macro', 'unweighted', 1, True),
+    ('ovr', 'macro', 'weighted', 1, True),
+    ('ovr', 'weighted', 'unweighted', 2, True),
+    ('ovr', 'weighted', 'weighted', 2, True),
+    ('ovr', 'micro', 'unweighted', 3, True),
+    ('ovr', 'micro', 'weighted', 3, True),
+    ('ovo', 'macro', 'unweighted', 4, True),
+    ('ovo', 'macro', 'weighted', 4, False),
+    ('ovo', 'weighted', 'unweighted', 5, True),
+    ('ovo', 'weighted', 'weighted', 5, False),
+    ('ovo', 'micro', 'unweighted', 6, False),
+    ('ovo', 'micro', 'weighted', 6, False),
+]
+for mode, avg, wt, _, _ in MC_COMBOS:
+    combo_counts[('multiclass ROC', mode, avg, wt)] = 0
+mc_iters = max(N // 5, len(MC_COMBOS))
+for idx in range(mc_iters):
+    mode, avg, wt, p2_code, is_valid = MC_COMBOS[idx % len(MC_COMBOS)]
+    k = rng.randint(3, 5); n = rng.randint(4 * k, 80)
+    cl = np.sort(nr.choice(np.arange(-30, 30), k, replace=False))
+    # Imbalanced class probabilities so macro != weighted on every dataset
+    probs = np.arange(1, k + 1, dtype=float) ** 2; probs /= probs.sum()
+    y = np.concatenate([cl, nr.choice(cl, n - k, p=probs)]); nr.shuffle(y)
+    s = np.exp(nr.normal(size=(n, k))); s /= s.sum(1, keepdims=True)
+    w = nr.uniform(.1, 3, n) if wt == 'weighted' else np.empty(0)
+    sw = w if w.size else None
+    if is_valid:
+        want_v = roc_auc_score(y, s, multi_class=mode, average=avg, sample_weight=sw)
+        case('multiclass ROC', (4, k, p2_code, y, s, w), [(f'{mode.upper()} {avg} {wt}', want_v, 0, 1e-11)])
+    else:
+        case_err('multiclass ROC', f'{mode.upper()} {avg} {wt} rejected', (4, k, p2_code, y, s, w), 'BadOption', ())
+    combo_counts[('multiclass ROC', mode, avg, wt)] += 1
+
 for _ in range(N):                                                               # correlation
     n = max(3, size()); a = b = np.zeros(n)
     while np.ptp(a) == 0: a = values(n)[1]
@@ -159,15 +389,37 @@ for _ in range(N // 3):                                                         
     txt = ','.join(f'c{j}' for j in range(m)) + nl + nl.join(','.join(map(cell, r)) for r in X) + rng.choice(['', nl])
     case('CSV', (8, 0, 0, list(txt.encode()), [], []), [('shape', m, 0, 0), ('shape', n, 0, 0), ('shape', m, 0, 0)] + [('value', v, 0, 0) for v in X.ravel()])
 
-np.concatenate(blob).tofile(D / 'cases.bin'); nat = np.concatenate(native)
+worker.close()
+missing_combos = [c for c, cnt in combo_counts.items() if cnt == 0]
+for c in missing_combos:
+    record('option combination coverage', False, 0, '>=1', c)
+
 print(f'seed {SEED}: {len(blob)} cases, {sum(checks.values())} values checked, {sum(wrong.values())} wrong')
+print(f'  option combinations covered: {len(combo_counts) - len(missing_combos)}/{len(combo_counts)} (min {min(combo_counts.values())} cases/combo)')
 for k in checks: print(f'  {k:42} {checks[k]:8} checked {wrong.get(k, 0):6} wrong')
 for k, v in first.items(): print(f'  FIRST {k}: got {v[0]!r} want {v[1]!r} input {v[2]}')
-bad = bool(wrong)
-for l in ('o3', 'oz'):
-    if not (D / f'{l}.wasm').exists(): print(f'  WASM {l}: MISSING'); bad = True; continue
-    subprocess.run(['node', str(HERE / 'run_wasm.mjs'), str(D / f'{l}.wasm'), str(D / 'cases.bin'), str(D / f'{l}.bin')], check=True)
-    w = np.fromfile(D / f'{l}.bin'); eq = len(w) == len(nat)
-    diff = int((~((w == nat) & (np.signbit(w) == np.signbit(nat)) | (np.isnan(w) & np.isnan(nat)))).sum()) if eq else -1
-    print(f'  WASM {l}: {len(w)} values, native {len(nat)}, differing {diff}'); bad |= diff != 0
+bad = bool(wrong) or bool(missing_combos) or bool(hang_by_op)
+
+if blob:
+    np.concatenate(blob).tofile(D / 'cases.bin'); nat = np.concatenate(native)
+    for l in ('o3', 'oz'):
+        if not (D / f'{l}.wasm').exists(): print(f'  WASM {l}: MISSING'); bad = True; continue
+        proc = subprocess.Popen(
+            ['node', str(HERE / 'run_wasm.mjs'), str(D / f'{l}.wasm'), str(D / 'cases.bin'), str(D / f'{l}.bin')],
+            start_new_session=True,
+        )
+        try:
+            rc = proc.wait(timeout=WASM_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            print(f'  WASM {l}: HANG (killed after {WASM_TIMEOUT}s)'); bad = True; continue
+        if rc != 0:
+            print(f'  WASM {l}: FAILED (exit {rc})'); bad = True; continue
+        w = np.fromfile(D / f'{l}.bin'); eq = len(w) == len(nat)
+        diff = int((~((w == nat) & (np.signbit(w) == np.signbit(nat)) | (np.isnan(w) & np.isnan(nat)))).sum()) if eq else -1
+        print(f'  WASM {l}: {len(w)} values, native {len(nat)}, differing {diff}'); bad |= diff != 0
 sys.exit(bad)

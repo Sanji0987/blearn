@@ -1,28 +1,91 @@
 namespace blearn.audit
 
-// One entry point for the whole public API. Returns how many values were written, or 0xFFFFFF00 + error code.
+// One entry point for the whole public API. Returns how many values were written, or 0xFFFFFF00 + error code
+// (on error, writes `[field_count, fields...]` into `out[0..4]`).
 @export("bp_run")
 pub fn bp_run(op: u32, p1: f64, p2: f64, a: [f64], b: [f64], c: [f64], mut out: [f64]) -> u32 {
     let r = Vec.new<f64>()
     let st = try run_op(op,p1,p2,a,b,c,mut r)
-    if st is .Err(e) { return 4294967040u32 + error_code(e) }
+    if st is .Err(e) { return 4294967040u32 + write_error(e, mut out) }
     if r.len() > out.len() { return 0u32 }
     for i in 0u64..r.len() { out[i] = r[i] }
     r.len().to_u32()
 }
 
-priv fn error_code(e: blearn.core.Error) -> u32 {
+priv fn write_error(e: blearn.core.Error, mut out: [f64]) -> u32 {
+    let has_buf = out.len() >= 4u64
     match e {
-        .Empty => 1u32
-        .Shape { expected: _, actual: _ } => 2u32
-        .DimensionOverflow => 3u32
-        .NonFinite { index: _ } => 4u32
-        .IndexOutOfBounds { index: _, len: _ } => 5u32
-        .BadOption => 6u32
-        .CsvSyntax { line: _, byte_offset: _ } => 7u32
-        .CsvRagged { line: _, expected_cols: _, actual_cols: _ } => 8u32
-        .CsvCell { line: _, col: _ } => 9u32
-        _ => 10u32
+        .Empty => {
+            if has_buf { out[0u64] = 0.0 }
+            1u32
+        }
+        .Shape { expected, actual } => {
+            if has_buf {
+                out[0u64] = 2.0
+                out[1u64] = expected.to_f64()
+                out[2u64] = actual.to_f64()
+            }
+            2u32
+        }
+        .DimensionOverflow => {
+            if has_buf { out[0u64] = 0.0 }
+            3u32
+        }
+        .NonFinite { index } => {
+            if has_buf {
+                out[0u64] = 1.0
+                out[1u64] = index.to_f64()
+            }
+            4u32
+        }
+        .IndexOutOfBounds { index, len } => {
+            if has_buf {
+                out[0u64] = 2.0
+                out[1u64] = index.to_f64()
+                out[2u64] = len.to_f64()
+            }
+            5u32
+        }
+        .BadOption => {
+            if has_buf { out[0u64] = 0.0 }
+            6u32
+        }
+        .Singular => {
+            if has_buf { out[0u64] = 0.0 }
+            7u32
+        }
+        .NotConverged { iterations } => {
+            if has_buf {
+                out[0u64] = 1.0
+                out[1u64] = iterations.to_f64()
+            }
+            8u32
+        }
+        .CsvSyntax { line, byte_offset } => {
+            if has_buf {
+                out[0u64] = 2.0
+                out[1u64] = line.to_f64()
+                out[2u64] = byte_offset.to_f64()
+            }
+            9u32
+        }
+        .CsvRagged { line, expected_cols, actual_cols } => {
+            if has_buf {
+                out[0u64] = 3.0
+                out[1u64] = line.to_f64()
+                out[2u64] = expected_cols.to_f64()
+                out[3u64] = actual_cols.to_f64()
+            }
+            10u32
+        }
+        .CsvCell { line, col } => {
+            if has_buf {
+                out[0u64] = 2.0
+                out[1u64] = line.to_f64()
+                out[2u64] = col.to_f64()
+            }
+            11u32
+        }
     }
 }
 
@@ -85,12 +148,26 @@ priv fn run_op(op: u32, p1: f64, p2: f64, a: [f64], b: [f64], c: [f64], mut r: V
     } else if op == 4u32 {
         let y = ints(a)
         let s = blearn.core.MatView.from_slice(a.len(),p1.to_u64(),b)?
-        r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Macro,sw)?)
-        r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Weighted,sw)?)
-        r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Micro,sw)?)
-        if sw is .None {
-            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Macro,.None)?)
-            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Weighted,.None)?)
+        if p2 == 0.0 {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Macro,sw)?)
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Weighted,sw)?)
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Micro,sw)?)
+            if sw is .None {
+                r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Macro,.None)?)
+                r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Weighted,.None)?)
+            }
+        } else if p2 == 1.0 {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Macro,sw)?)
+        } else if p2 == 2.0 {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Weighted,sw)?)
+        } else if p2 == 3.0 {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovr,.Micro,sw)?)
+        } else if p2 == 4.0 {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Macro,sw)?)
+        } else if p2 == 5.0 {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Weighted,sw)?)
+        } else {
+            r.push(blearn.metrics.roc_auc_score_multiclass(y,s,.Ovo,.Micro,sw)?)
         }
     } else if op == 5u32 {
         r.push(blearn.metrics.pearsonr(a,b)?)

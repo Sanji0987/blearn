@@ -1,0 +1,306 @@
+namespace blearn.core
+
+// State-preservation tests, shrinking std.Tape random action tests, and NeumaierSum split/merge tests.
+
+priv fn assert_mat_eq(m: Matrix, want_rows: u64, want_cols: u64, want_data: [f64]) {
+    assert m.rows == want_rows
+    assert m.cols == want_cols
+    assert m.data.len() == want_data.len()
+    for i in 0u64..want_data.len() {
+        assert m.data[i] == want_data[i]
+    }
+}
+
+priv fn assert_u64_vec_eq(got: [u64], want: [u64]) {
+    assert got.len() == want.len()
+    for i in 0u64..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Failed calls change nothing (Matrix.set, MatView.take_rows_into, FoldAssignment.fill_fold)
+// ---------------------------------------------------------------------------
+
+test "failed calls leave Matrix.set, MatView.take_rows_into, and FoldAssignment.fill_fold targets unchanged" {
+    // 1a. Matrix.set: bad row, bad col, both bad
+    let init_set: [f64; 6] = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0]
+    let m = Matrix.from_slice(2u64, 3u64, init_set)?
+    assert (try m.set(2u64, 0u64, 999.0)) is .Err(.IndexOutOfBounds { index: 2u64, len: 2u64 })
+    assert_mat_eq(m, 2u64, 3u64, init_set)
+    assert (try m.set(1u64, 3u64, 999.0)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_mat_eq(m, 2u64, 3u64, init_set)
+    assert (try m.set(99u64, 77u64, -1.0)) is .Err(.IndexOutOfBounds { index: 99u64, len: 2u64 })
+    assert_mat_eq(m, 2u64, 3u64, init_set)
+
+    // 1b. MatView.take_rows_into: bad index first, middle, and last (both shrink and grow sizes)
+    let src = Matrix.from_slice(3u64, 2u64, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let init_dst: [f64; 6] = [101.0, 102.0, 103.0, 104.0, 105.0, 106.0]
+    let dst = Matrix.from_slice(2u64, 3u64, init_dst)?
+
+    // Bad index first (both smaller target 1x2 and larger target 5x2 than dst's 2x3)
+    assert (try src.view().take_rows_into([3u64], mut dst)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+    assert (try src.view().take_rows_into([3u64, 0u64, 1u64, 2u64, 0u64], mut dst)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+
+    // Bad index in the middle (both smaller 2x2 and larger 5x2)
+    assert (try src.view().take_rows_into([0u64, 99u64, 1u64], mut dst)) is .Err(.IndexOutOfBounds { index: 99u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+    assert (try src.view().take_rows_into([0u64, 1u64, 4u64, 2u64, 0u64], mut dst)) is .Err(.IndexOutOfBounds { index: 4u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+
+    // Bad index last (both smaller 2x2 and larger 5x2)
+    assert (try src.view().take_rows_into([0u64, 3u64], mut dst)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+    assert (try src.view().take_rows_into([0u64, 1u64, 2u64, 1u64, 5u64], mut dst)) is .Err(.IndexOutOfBounds { index: 5u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+
+    // Strided MatView (ld > cols with NaN in gaps) must also leave dst untouched on failure
+    let gappy: [f64; 11] = [1.0, 2.0, std.f64.NAN, std.f64.NAN, 3.0, 4.0, std.f64.NAN, std.f64.NAN, 5.0, 6.0, std.f64.NAN]
+    let strided = MatView.with_ld(3u64, 2u64, 4u64, gappy)?
+    assert (try strided.take_rows_into([3u64, 0u64], mut dst)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+    assert (try strided.take_rows_into([0u64, 3u64, 1u64], mut dst)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+    assert (try strided.take_rows_into([0u64, 1u64, 2u64, 3u64], mut dst)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_mat_eq(dst, 2u64, 3u64, init_dst)
+
+    // 1c. FoldAssignment.fill_fold: out-of-bounds fold leaves both train and val buffers untouched
+    let assign = blearn.split.KFold { n_splits: 3u64 }.assign(9u64)?
+    let init_tr: [u64; 4] = [701u64, 702u64, 703u64, 704u64]
+    let init_va: [u64; 2] = [801u64, 802u64]
+    let tr = init_tr.to_vec()
+    let va = init_va.to_vec()
+    assert (try assign.fill_fold(3u64, mut tr, mut va)) is .Err(.IndexOutOfBounds { index: 3u64, len: 3u64 })
+    assert_u64_vec_eq(tr, init_tr)
+    assert_u64_vec_eq(va, init_va)
+    assert (try assign.fill_fold(999u64, mut tr, mut va)) is .Err(.IndexOutOfBounds { index: 999u64, len: 3u64 })
+    assert_u64_vec_eq(tr, init_tr)
+    assert_u64_vec_eq(va, init_va)
+}
+
+// ---------------------------------------------------------------------------
+// 2a. Shrinking std.Tape random action test against a fresh-Vec reference model
+// ---------------------------------------------------------------------------
+
+@tag("prop")
+test "random sequences of set, take_rows_into, and fill_fold on reused buffers match fresh Vec model" (seed: u64, mut t: std.Tape) {
+    let src_rows = t.uint_span(2u64, 10u64)
+    let src_cols = t.uint_span(1u64, 5u64)
+    let gap = t.uint_span(0u64, 3u64)
+    let ld = src_cols + gap
+    let src_compact = Vec.with_capacity<f64>(src_rows * src_cols)
+    let src_gappy = Vec.with_capacity<f64>(src_rows * ld)
+    for _ in 0u64..src_rows {
+        for _ in 0u64..src_cols {
+            let v = t.int_span(-100i64, 100i64).to_f64() * 0.25
+            src_compact.push(v)
+            src_gappy.push(v)
+        }
+        for _ in src_cols..ld {
+            src_gappy.push(std.f64.NAN)
+        }
+    }
+    let src_view = MatView.with_ld(src_rows, src_cols, ld, src_gappy)?
+
+    let m_rows = t.uint_span(1u64, 6u64)
+    let m_cols = t.uint_span(1u64, 5u64)
+    let m_data = Vec.with_capacity<f64>(m_rows * m_cols)
+    for _ in 0u64..(m_rows * m_cols) {
+        m_data.push(t.int_span(-50i64, 50i64).to_f64() * 0.5)
+    }
+    let dst = Matrix.from_slice(m_rows, m_cols, m_data)?
+
+    let n_splits = t.uint_span(2u64, 5u64)
+    let n_samples = t.uint_span(n_splits, 20u64)
+    let assign = blearn.split.KFold { n_splits }.assign(n_samples)?
+    let m_tr = [10u64, 20u64, 30u64].to_vec()
+    let m_va = [40u64, 50u64].to_vec()
+    let tr_buf = [10u64, 20u64, 30u64].to_vec()
+    let va_buf = [40u64, 50u64].to_vec()
+
+    let steps = t.uint_span(8u64, 30u64)
+    for _ in 0u64..steps {
+        let op = t.uint_span(0u64, 2u64)
+        if op == 0u64 {
+            // Matrix.set (valid and out-of-bounds row/col)
+            let r = t.uint_span(0u64, m_rows + 2u64)
+            let c = t.uint_span(0u64, m_cols + 2u64)
+            let val = t.int_span(-200i64, 200i64).to_f64() * 0.125
+            let res = try dst.set(r, c, val)
+            if r >= m_rows {
+                assert res is .Err(.IndexOutOfBounds { index: got_i, len: got_l }) && got_i == r && got_l == m_rows
+            } else if c >= m_cols {
+                assert res is .Err(.IndexOutOfBounds { index: got_i, len: got_l }) && got_i == c && got_l == m_cols
+            } else {
+                assert res is .Ok(())
+                let fresh = Vec.with_capacity<f64>(m_data.len())
+                for k in 0u64..m_data.len() {
+                    fresh.push(if k == r * m_cols + c { val } else { m_data[k] })
+                }
+                m_data = move fresh
+            }
+            assert_mat_eq(dst, m_rows, m_cols, m_data)
+        } else if op == 1u64 {
+            // MatView.take_rows_into (empty, shrink, grow, and bad indices at any position)
+            let k = t.uint_span(0u64, 10u64)
+            let idx = Vec.with_capacity<u64>(k)
+            let has_bad = false
+            let first_bad: u64 = 0u64
+            for _ in 0u64..k {
+                let ix = t.uint_span(0u64, src_rows + 1u64)
+                idx.push(ix)
+                if ix >= src_rows && !has_bad {
+                    has_bad = true
+                    first_bad = ix
+                }
+            }
+            let res = try src_view.take_rows_into(idx, mut dst)
+            if has_bad {
+                assert res is .Err(.IndexOutOfBounds { index: got_i, len: got_l }) && got_i == first_bad && got_l == src_rows
+            } else {
+                assert res is .Ok(())
+                let fresh = Vec.with_capacity<f64>(k * src_cols)
+                for row_i in idx {
+                    for col_i in 0u64..src_cols {
+                        fresh.push(src_compact[row_i * src_cols + col_i])
+                    }
+                }
+                m_data = move fresh
+                m_rows = k
+                m_cols = src_cols
+            }
+            assert_mat_eq(dst, m_rows, m_cols, m_data)
+        } else {
+            // FoldAssignment.fill_fold (valid and out-of-bounds fold index)
+            let f = t.uint_span(0u64, n_splits + 2u64)
+            let res = try assign.fill_fold(f, mut tr_buf, mut va_buf)
+            if f >= n_splits {
+                assert res is .Err(.IndexOutOfBounds { index: got_i, len: got_l }) && got_i == f && got_l == n_splits
+            } else {
+                assert res is .Ok(())
+                let fresh_tr = Vec.new<u64>()
+                let fresh_va = Vec.new<u64>()
+                let target = f.to_u32()
+                for i in 0u64..n_samples {
+                    if assign.fold_of[i] == target {
+                        fresh_va.push(i)
+                    } else {
+                        fresh_tr.push(i)
+                    }
+                }
+                m_tr = move fresh_tr
+                m_va = move fresh_va
+            }
+            assert_u64_vec_eq(tr_buf, m_tr)
+            assert_u64_vec_eq(va_buf, m_va)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2b. NeumaierSum split at random points and merged vs single pass
+// ---------------------------------------------------------------------------
+
+priv fn pow10_small(e: i64) -> f64 {
+    let p = 1.0
+    if e >= 0i64 {
+        for _ in 0i64..e { p *= 10.0 }
+    } else {
+        for _ in 0i64..(-e) { p *= 0.1 }
+    }
+    p
+}
+
+@tag("prop")
+test "NeumaierSum split at random points and merged matches one pass within quadratic rounding bound" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(2u64, 96u64)
+    let xs = Vec.with_capacity<f64>(n)
+    let abs_sum = 0.0
+    let big_offset = if t.bool() { 1e8 } else { 0.0 }
+    for i in 0u64..n {
+        let v = if big_offset > 0.0 && i == 0u64 {
+            big_offset
+        } else if big_offset > 0.0 && i == n - 1u64 {
+            -big_offset
+        } else {
+            let mant = t.int_span(-1000i64, 1000i64).to_f64() * 0.125
+            let exp = t.int_span(-5i64, 5i64)
+            mant * pow10_small(exp)
+        }
+        xs.push(v)
+        abs_sum += v.abs()
+    }
+
+    // Single pass reference
+    let one = NeumaierSum.new()
+    for x in xs {
+        one.add(x)
+    }
+    let s_one = one.finish()
+
+    // Choose k random cut points in 0..=n, sort them, and accumulate each chunk independently.
+    let k = t.uint_span(1u64, 7u64)
+    let cuts = Vec.with_capacity<u64>(k + 2u64)
+    cuts.push(0u64)
+    for _ in 0u64..k {
+        cuts.push(t.uint_span(0u64, n))
+    }
+    cuts.push(n)
+    // Insertion sort small cut list
+    for i in 1u64..cuts.len() {
+        let key = cuts[i]
+        let j = i
+        while j > 0u64 && cuts[j - 1u64] > key {
+            cuts[j] = cuts[j - 1u64]
+            j -= 1u64
+        }
+        cuts[j] = key
+    }
+
+    let chunks = Vec.with_capacity<NeumaierSum>(cuts.len() - 1u64)
+    for c in 0u64..(cuts.len() - 1u64) {
+        let part = NeumaierSum.new()
+        for idx in cuts[c]..cuts[c + 1u64] {
+            part.add(xs[idx])
+        }
+        chunks.push(part)
+    }
+
+    // Left-to-right merge
+    let seq_m = NeumaierSum.new()
+    for part in chunks {
+        seq_m.merge(part)
+    }
+    let s_seq = seq_m.finish()
+
+    // Pairwise / tree-order merge
+    let tree = Vec.with_capacity<NeumaierSum>(chunks.len())
+    for part in chunks {
+        tree.push(part)
+    }
+    while tree.len() > 1u64 {
+        let next = Vec.with_capacity<NeumaierSum>((tree.len() + 1u64) / 2u64)
+        let i: u64 = 0u64
+        while i + 1u64 < tree.len() {
+            let acc = tree[i]
+            acc.merge(tree[i + 1u64])
+            next.push(acc)
+            i += 2u64
+        }
+        if i < tree.len() {
+            next.push(tree[i])
+        }
+        tree = move next
+    }
+    let s_tree = tree[0u64].finish()
+
+    // Justified rounding bound (Higham / Neumaier): compensated summation reduces O(n*u) drift to
+    // O(u * |S| + n^2 * u^2 * sum(|x_i|)), strictly tighter than naive O(u * sum(|x_i|)).
+    let u = 1.1102230246251565e-16
+    let n_f = n.to_f64()
+    let tol = 4.0 * u * s_one.abs() + 8.0 * n_f * n_f * u * u * abs_sum
+    assert (s_seq - s_one).abs() <= tol
+    assert (s_tree - s_one).abs() <= tol
+}

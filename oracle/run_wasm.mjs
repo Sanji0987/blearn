@@ -11,8 +11,16 @@ while (i < d.length) {
   const [op, p1, p2, la, lb, lc] = d.subarray(i, i + 6); i += 6;
   const bufs = [la, lb, lc].map((l) => { const s = d.subarray(i, i + l); i += l; return put(s); });
   const o = e.blood_alloc(CAP * 8, 8) >>> 0;
-  let n = e.bp_run(op, p1, p2, ...bufs.flat(), o, CAP) >>> 0; if (n > CAP) n = 0;
-  chunks.push(Float64Array.of(n), new Float64Array(e.memory.buffer, o, n).slice());
+  const rawN = e.bp_run(op, p1, p2, ...bufs.flat(), o, CAP) >>> 0;
+  if (rawN >= 0xFFFFFF00) {
+    const code = rawN - 0xFFFFFF00;
+    const ev = new Float64Array(e.memory.buffer, o, 4);
+    const nf = ev[0] | 0;
+    chunks.push(Float64Array.of(-code, nf), ev.slice(1, 1 + nf));
+  } else {
+    const n = rawN > CAP ? 0 : rawN;
+    chunks.push(Float64Array.of(n), new Float64Array(e.memory.buffer, o, n).slice());
+  }
   e.blood_free(o, CAP * 8); for (const [p, l] of bufs) if (l) e.blood_free(p, l * 8);
 }
 writeFileSync(outp, Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))));
