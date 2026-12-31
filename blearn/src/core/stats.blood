@@ -456,9 +456,20 @@ pub fn is_constant_feature(var: f64, mean_val: f64, n_samples: u64) -> bool {
     (var - linear_bound).sqrt() <= term
 }
 
-/// Linear interpolation quantile on an already-sorted non-empty slice.
+/// Linear interpolation between order statistics `v_lo` and `v_hi` with weight `frac in [0, 1)`.
 ///
-/// Falls back to `(1 - frac) * lo + frac * hi` when `hi - lo` overflows `f64::MAX`.
+/// Falls back to `(1 - frac) * v_lo + frac * v_hi` when `v_hi - v_lo` overflows `f64::MAX`.
+@inline(always)
+priv fn quantile_interp(v_lo: f64, v_hi: f64, frac: f64) -> f64 {
+    let diff = v_hi - v_lo
+    if diff.is_finite() {
+        v_lo + frac * diff
+    } else {
+        (1.0 - frac) * v_lo + frac * v_hi
+    }
+}
+
+/// Linear interpolation quantile on an already-sorted non-empty slice.
 priv fn quantile_from_sorted(sorted: [f64], q: f64) -> f64 {
     let n = sorted.len()
     if n == 1u64 {
@@ -471,33 +482,83 @@ priv fn quantile_from_sorted(sorted: [f64], q: f64) -> f64 {
     if lo == hi {
         return sorted[lo]
     }
-    let frac = pos - lo_f
-    let diff = sorted[hi] - sorted[lo]
-    if diff.is_finite() {
-        sorted[lo] + frac * diff
-    } else {
-        (1.0 - frac) * sorted[lo] + frac * sorted[hi]
-    }
+    quantile_interp(sorted[lo], sorted[hi], pos - lo_f)
 }
 
 /// Compute quantile `q` in `[0.0, 1.0]` using linear interpolation (`np.quantile(..., method="linear")`).
+///
+/// Uses zero-allocation total-order min/max scans for endpoints and branchless Block-Hoare
+/// Introselect for interior quantiles, staying bit-for-bit identical to sorting with `std.slice.sort_f64`.
 pub fn quantile(xs: [f64], q: f64) -> f64 fails { Error } {
-    if xs.len() == 0u64 {
+    let n = xs.len()
+    if n == 0u64 {
         fail .Empty
     }
     if !q.is_finite() || q < 0.0 || q > 1.0 {
         fail .BadOption
     }
-    check_finite_slice(xs)?
+    if n == 1u64 {
+        let v = xs[0u64]
+        if !v.is_finite() {
+            fail .NonFinite { index: 0u64 }
+        }
+        return v
+    }
 
-    let sorted = xs.to_vec()
-    std.slice.sort_f64(mut sorted)
-    quantile_from_sorted(sorted, q)
+    let pos = q * (n - 1u64).to_f64()
+    let lo_f = pos.floor()
+    let lo = lo_f.to_u64()
+    let hi = pos.ceil().to_u64()
+
+    if hi == 0u64 || lo == n - 1u64 {
+        let want_min = hi == 0u64
+        let best = f64_total_key(xs[0u64])
+        for i in 0u64..n {
+            let v = xs[i]
+            if !v.is_finite() {
+                fail .NonFinite { index: i }
+            }
+            let k = f64_total_key(v)
+            if (want_min && k < best) || (!want_min && k > best) {
+                best = k
+            }
+        }
+        return total_key_to_f64(best)
+    }
+
+    let keys = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let v = xs[i]
+        if !v.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        keys.push(f64_total_key(v))
+    }
+
+    let off_l = if n >= 128u64 { Vec.filled<u64>(64u64, 0u64) } else { Vec.new<u64>() }
+    let off_r = if n >= 128u64 { Vec.filled<u64>(64u64, 0u64) } else { Vec.new<u64>() }
+    let hi_bound = introselect_u64(mut keys, 0u64, n, lo, select_depth_limit(n), mut off_l, mut off_r)
+    let v_lo = total_key_to_f64(keys[lo])
+    if lo == hi {
+        return v_lo
+    }
+    let min_k = keys[lo + 1u64]
+    for i in (lo + 2u64)..hi_bound {
+        let k = keys[i]
+        if k < min_k {
+            min_k = k
+        }
+    }
+    quantile_interp(v_lo, total_key_to_f64(min_k), pos - lo_f)
 }
 
-/// Compute multiple quantiles `qs` in a single sort pass (`np.quantile(x, qs, method="linear")`).
+/// Compute multiple quantiles `qs` (`np.quantile(x, qs, method="linear")`).
+///
+/// Uses recursive branchless Block-Hoare multi-select when few distinct order statistics are needed
+/// and switches to `std.slice.sort_f64` when many quantiles are requested.
 pub fn quantiles(xs: [f64], qs: [f64]) -> Vec<f64> fails { Error } {
-    if xs.len() == 0u64 {
+    let n = xs.len()
+    if n == 0u64 {
         fail .Empty
     }
     for q in qs {
@@ -505,13 +566,93 @@ pub fn quantiles(xs: [f64], qs: [f64]) -> Vec<f64> fails { Error } {
             fail .BadOption
         }
     }
-    check_finite_slice(xs)?
+    let m = qs.len()
+    if m == 0u64 {
+        check_finite_slice(xs)?
+        return Vec.new<f64>()
+    }
+    if m == 1u64 {
+        let v = quantile(xs, qs[0u64])?
+        let out = Vec.with_capacity<f64>(1u64)
+        out.push(v)
+        return out
+    }
+    if n == 1u64 {
+        let v = xs[0u64]
+        if !v.is_finite() {
+            fail .NonFinite { index: 0u64 }
+        }
+        return Vec.filled<f64>(m, v)
+    }
 
-    let sorted = xs.to_vec()
-    std.slice.sort_f64(mut sorted)
-    let out = Vec.with_capacity<f64>(qs.len())
+    // Bound the target list before allocating it. On tiny slices the standard
+    // sort avoids histogram setup. Above 64 rows setup dominates until a few
+    // hundred rows, then dense queries favor sorting (especially with ties).
+    let use_select = if n <= 64u64 {
+        m <= 8u64
+    } else if n < 256u64 {
+        m <= 64u64
+    } else {
+        m <= 16u64 || (m <= 128u64 && m * 1024u64 <= n)
+    }
+    if !use_select {
+        check_finite_slice(xs)?
+        let sorted = xs.to_vec()
+        std.slice.sort_f64(mut sorted)
+        let out = Vec.with_capacity<f64>(m)
+        for q in qs {
+            out.push(quantile_from_sorted(sorted, q))
+        }
+        return out
+    }
+
+    let nm1 = (n - 1u64).to_f64()
+    let raw_targets = Vec.with_capacity<u64>(m * 2u64)
     for q in qs {
-        out.push(quantile_from_sorted(sorted, q))
+        let pos = q * nm1
+        let lo = pos.floor().to_u64()
+        let hi = pos.ceil().to_u64()
+        raw_targets.push(lo)
+        if hi != lo {
+            raw_targets.push(hi)
+        }
+    }
+    std.slice.sort(mut raw_targets)
+    let targets = Vec.with_capacity<u64>(raw_targets.len())
+    let prev_t = raw_targets[0u64]
+    targets.push(prev_t)
+    for i in 1u64..raw_targets.len() {
+        let t = raw_targets[i]
+        if t != prev_t {
+            targets.push(t)
+            prev_t = t
+        }
+    }
+
+    let nt = targets.len()
+    let keys = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let v = xs[i]
+        if !v.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        keys.push(f64_total_key(v))
+    }
+    let off_l = if n >= 128u64 { Vec.filled<u64>(64u64, 0u64) } else { Vec.new<u64>() }
+    let off_r = if n >= 128u64 { Vec.filled<u64>(64u64, 0u64) } else { Vec.new<u64>() }
+    multiselect_u64(mut keys, 0u64, n, targets, 0u64, nt, select_depth_limit(n), mut off_l, mut off_r)
+    let out = Vec.with_capacity<f64>(m)
+    for q in qs {
+        let pos = q * nm1
+        let lo_f = pos.floor()
+        let lo = lo_f.to_u64()
+        let hi = pos.ceil().to_u64()
+        let v_lo = total_key_to_f64(keys[lo])
+        if lo == hi {
+            out.push(v_lo)
+        } else {
+            out.push(quantile_interp(v_lo, total_key_to_f64(keys[hi]), pos - lo_f))
+        }
     }
     out
 }
@@ -552,9 +693,21 @@ priv fn sort_val_idx(xs: [f64], stable_ties: bool) -> Vec<ValIdx> fails { Error 
 }
 
 /// Return indices that sort `xs` in ascending order with stable tie-breaking (`np.argsort(..., kind="stable")`).
+///
+/// Uses comparison sorting on small inputs and stable 8-bit LSD radix sort on `f64` order keys for
+/// large inputs, treating `-0.0` and `+0.0` as equal.
 pub fn argsort_f64(xs: [f64]) -> Vec<u64> fails { Error } {
-    let pairs = sort_val_idx(xs, true)?
-    let out = Vec.with_capacity<u64>(pairs.len())
+    let n = xs.len()
+    if n < RADIX_KEY_IDX_THRESHOLD {
+        let pairs = sort_val_idx(xs, true)?
+        let out = Vec.with_capacity<u64>(n)
+        for p in pairs {
+            out.push(p.idx)
+        }
+        return out
+    }
+    let pairs = radix_sort_key_idx(xs, true)?
+    let out = Vec.with_capacity<u64>(n)
     for p in pairs {
         out.push(p.idx)
     }
@@ -562,21 +715,43 @@ pub fn argsort_f64(xs: [f64]) -> Vec<u64> fails { Error } {
 }
 
 /// Assign 1-based ranks with average tie-breaking (`scipy.stats.rankdata(x, method="average")`).
+///
+/// Uses comparison sorting on small inputs and 8-bit LSD radix sort on `f64` order keys for
+/// large inputs, treating `-0.0` and `+0.0` as equal.
 pub fn rankdata_average(xs: [f64]) -> Vec<f64> fails { Error } {
-    if xs.len() == 0u64 {
+    let n = xs.len()
+    if n == 0u64 {
         fail .Empty
     }
-    let pairs = sort_val_idx(xs, false)?
-    let n = pairs.len()
+    if n < RADIX_KEY_IDX_THRESHOLD {
+        let pairs = sort_val_idx(xs, false)?
+        let ranks = Vec.filled<f64>(n, 0.0)
+        let start: u64 = 0u64
+        while start < n {
+            let v = pairs[start].val
+            let end = start + 1u64
+            while end < n && pairs[end].val == v {
+                end += 1u64
+            }
+            // 1-based positions are (start + 1)..=end; their average is ((start + 1) + end) / 2.
+            let avg_rank = ((start + 1u64).to_f64() + end.to_f64()) * 0.5
+            for k in start..end {
+                ranks[pairs[k].idx] = avg_rank
+            }
+            start = end
+        }
+        return ranks
+    }
+
+    let pairs = radix_sort_key_idx(xs, false)?
     let ranks = Vec.filled<f64>(n, 0.0)
     let start: u64 = 0u64
     while start < n {
-        let v = pairs[start].val
+        let k0 = pairs[start].key
         let end = start + 1u64
-        while end < n && pairs[end].val == v {
+        while end < n && pairs[end].key == k0 {
             end += 1u64
         }
-        // 1-based positions are (start + 1)..=end; their average is ((start + 1) + end) / 2.
         let avg_rank = ((start + 1u64).to_f64() + end.to_f64()) * 0.5
         for k in start..end {
             ranks[pairs[k].idx] = avg_rank

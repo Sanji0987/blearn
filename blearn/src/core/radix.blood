@@ -1,0 +1,433 @@
+namespace blearn.core
+
+// Pure-Blood, zero-unsafe, caps: [] sorting and order-statistic primitives:
+// - Order-preserving IEEE-754 f64 <-> u64 key mappings
+// - Stable 8-bit LSD radix sort (1-pass histogram, sign-aware redundant-byte skip, sorted/reversed exits)
+// - Branchless Block-Hoare Introselect and recursive Multi-Select for exact quantiles
+
+/// Key-index pair sorted by stable LSD radix sort for `argsort_f64` and `rankdata_average`.
+@derive(Copy)
+priv struct KeyIdx {
+    pub key: u64
+    pub idx: u64
+}
+
+/// Minimum slice length for switching `argsort_f64` / `rankdata_average` from comparison sort to
+/// stable 8-bit LSD radix sort (measured empirically across random and tied inputs).
+priv const RADIX_KEY_IDX_THRESHOLD: u64 = 256u64
+
+/// Map a finite `f64` to an order-preserving `u64` key where `-0.0` and `+0.0` share the same key.
+@inline(always)
+priv fn f64_order_key(x: f64) -> u64 {
+    if x == 0.0 { 0x8000_0000_0000_0000u64 } else { f64_total_key(x) }
+}
+
+/// Bijective IEEE-754 total-order mapping (`-0.0` immediately precedes `+0.0`, matching `std.slice.sort_f64`).
+@inline(always)
+priv fn f64_total_key(x: f64) -> u64 {
+    let b = x.to_bits()
+    if (b >> 63u64) != 0u64 {
+        b ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        b ^ 0x8000_0000_0000_0000u64
+    }
+}
+
+/// Exact inverse of [[f64_total_key]] preserving every bit including the sign bit of `-0.0`.
+@inline(always)
+priv fn total_key_to_f64(k: u64) -> f64 {
+    if (k >> 63u64) != 0u64 {
+        std.f64.from_bits(k ^ 0x8000_0000_0000_0000u64)
+    } else {
+        std.f64.from_bits(k ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    }
+}
+
+/// Reverse a slice of [[KeyIdx]] in place.
+priv fn reverse_key_idx(mut xs: [KeyIdx], lo: u64, hi: u64) {
+    let i = lo
+    let j = hi
+    while i + 1u64 < j {
+        j -= 1u64
+        let tmp = xs[i]
+        xs[i] = xs[j]
+        xs[j] = tmp
+        i += 1u64
+    }
+}
+
+/// Stable 8-bit LSD radix sort over finite `xs`, treating `-0.0` and `+0.0` as equal.
+///
+/// Precomputes all 8 byte histograms in a single initial scan alongside finiteness validation,
+/// already-sorted / reversed detection, and per-sign bit-variation masks. Any lower byte `p < 7`
+/// that is constant within negative values and constant within non-negative values is skipped
+/// safely because byte 7 separates signs and stabilizes within-sign ordering.
+priv fn radix_sort_key_idx(xs: [f64], stable_ties: bool) -> Vec<KeyIdx> fails { Error } {
+    let n = xs.len()
+    if n == 0u64 {
+        return Vec.new<KeyIdx>()
+    }
+
+    let a = Vec.with_capacity<KeyIdx>(n)
+    let counts = Vec.filled<u64>(2048u64, 0u64)
+    let sorted = true
+    let rev_weak = true
+    let rev_strict = true
+    let prev_k: u64 = 0u64
+    let pos_or: u64 = 0u64
+    let pos_and: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let neg_or: u64 = 0u64
+    let neg_and: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let has_pos = false
+    let has_neg = false
+
+    for i in 0u64..n {
+        let v = xs[i]
+        if !v.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        let k = f64_order_key(v)
+        a.push(KeyIdx { key: k, idx: i })
+        if i > 0u64 {
+            if k < prev_k { sorted = false }
+            if k > prev_k { rev_weak = false }
+            if k >= prev_k { rev_strict = false }
+        }
+        prev_k = k
+        if (k >> 63u64) != 0u64 {
+            has_pos = true
+            pos_or = pos_or | k
+            pos_and = pos_and & k
+        } else {
+            has_neg = true
+            neg_or = neg_or | k
+            neg_and = neg_and & k
+        }
+        counts[k & 0xFFu64] += 1u64
+        counts[256u64 + ((k >> 8u64) & 0xFFu64)] += 1u64
+        counts[512u64 + ((k >> 16u64) & 0xFFu64)] += 1u64
+        counts[768u64 + ((k >> 24u64) & 0xFFu64)] += 1u64
+        counts[1024u64 + ((k >> 32u64) & 0xFFu64)] += 1u64
+        counts[1280u64 + ((k >> 40u64) & 0xFFu64)] += 1u64
+        counts[1536u64 + ((k >> 48u64) & 0xFFu64)] += 1u64
+        counts[1792u64 + ((k >> 56u64) & 0xFFu64)] += 1u64
+    }
+
+    if sorted {
+        return a
+    }
+    if rev_weak {
+        reverse_key_idx(mut a, 0u64, n)
+        if stable_ties && !rev_strict {
+            // Restore ascending original index order within each tied-key run.
+            let s: u64 = 0u64
+            while s < n {
+                let k0 = a[s].key
+                let e = s + 1u64
+                while e < n && a[e].key == k0 {
+                    e += 1u64
+                }
+                if e - s > 1u64 {
+                    reverse_key_idx(mut a, s, e)
+                }
+                s = e
+            }
+        }
+        return a
+    }
+
+    let pos_diff = if has_pos { pos_or ^ pos_and } else { 0u64 }
+    let neg_diff = if has_neg { neg_or ^ neg_and } else { 0u64 }
+    let lower_diff = pos_diff | neg_diff
+    let first_k = a[0u64].key
+
+    let b = Vec.filled<KeyIdx>(n, KeyIdx { key: 0u64, idx: 0u64 })
+    let in_a = true
+    for p in 0u64..8u64 {
+        let shift = p * 8u64
+        let base = p * 256u64
+        if p < 7u64 {
+            if ((lower_diff >> shift) & 0xFFu64) == 0u64 {
+                continue
+            }
+        } else {
+            if counts[base + ((first_k >> 56u64) & 0xFFu64)] == n {
+                continue
+            }
+        }
+        let sum: u64 = 0u64
+        for j in 0u64..256u64 {
+            let c = counts[base + j]
+            counts[base + j] = sum
+            sum += c
+        }
+        if in_a {
+            for i in 0u64..n {
+                let item = a[i]
+                let bkt = base + ((item.key >> shift) & 0xFFu64)
+                let pos = counts[bkt]
+                counts[bkt] = pos + 1u64
+                b[pos] = item
+            }
+        } else {
+            for i in 0u64..n {
+                let item = b[i]
+                let bkt = base + ((item.key >> shift) & 0xFFu64)
+                let pos = counts[bkt]
+                counts[bkt] = pos + 1u64
+                a[pos] = item
+            }
+        }
+        in_a = !in_a
+    }
+    if in_a { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// Branchless Block-Hoare Introselect and Recursive Multi-Select on `u64` keys
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn swap_u64(mut a: [u64], i: u64, j: u64) {
+    let tmp = a[i]
+    a[i] = a[j]
+    a[j] = tmp
+}
+
+priv fn insertion_sort_u64(mut a: [u64], left: u64, right: u64) {
+    if right <= left + 1u64 {
+        return
+    }
+    for i in (left + 1u64)..right {
+        let key = a[i]
+        let j = i
+        while j > left && a[j - 1u64] > key {
+            a[j] = a[j - 1u64]
+            j -= 1u64
+        }
+        a[j] = key
+    }
+}
+
+@inline(always)
+priv fn median3_val(x: u64, y: u64, z: u64) -> u64 {
+    if x < y {
+        if y < z { y } else if x < z { z } else { x }
+    } else {
+        if x < z { x } else if y < z { z } else { y }
+    }
+}
+
+@inline(always)
+priv fn choose_pivot_u64(a: [u64], left: u64, right: u64) -> u64 {
+    let len = right - left
+    let mid = left + len / 2u64
+    let last = right - 1u64
+    if len <= 64u64 {
+        return median3_val(a[left], a[mid], a[last])
+    }
+    let step = len / 8u64
+    let m1 = median3_val(a[left], a[left + step], a[left + 2u64 * step])
+    let m2 = median3_val(a[mid - step], a[mid], a[mid + step])
+    let m3 = median3_val(a[last - 2u64 * step], a[last - step], a[last])
+    median3_val(m1, m2, m3)
+}
+
+/// Branchless Block-Hoare partition of `a[left..right]` around `pivot` (an element of `a[left..right]`).
+///
+/// Guarantees a strictly non-empty split `left < p < right` with `a[left..p] <= pivot` and
+/// `a[p..right] >= pivot`, avoiding branch mispredictions on 64-element blocks while splitting
+/// all-equal subarrays evenly down the middle.
+priv fn partition_block_u64(
+    mut a: [u64],
+    left: u64,
+    right: u64,
+    pivot: u64,
+    mut off_l: [u64],
+    mut off_r: [u64],
+) -> u64 {
+    let l = left
+    let r = right
+    let start_l: u64 = 0u64
+    let num_l: u64 = 0u64
+    let start_r: u64 = 0u64
+    let num_r: u64 = 0u64
+
+    while r - l >= 128u64 {
+        if num_l == start_l {
+            start_l = 0u64
+            num_l = 0u64
+            for t in 0u64..64u64 {
+                off_l[num_l] = t
+                num_l += if a[l + t] >= pivot { 1u64 } else { 0u64 }
+            }
+        }
+        if num_r == start_r {
+            start_r = 0u64
+            num_r = 0u64
+            let r_end = r - 1u64
+            for t in 0u64..64u64 {
+                off_r[num_r] = t
+                num_r += if a[r_end - t] <= pivot { 1u64 } else { 0u64 }
+            }
+        }
+        let rem_l = num_l - start_l
+        let rem_r = num_r - start_r
+        let k = if rem_l < rem_r { rem_l } else { rem_r }
+        let r_end = r - 1u64
+        for s in 0u64..k {
+            let il = l + off_l[start_l + s]
+            let ir = r_end - off_r[start_r + s]
+            swap_u64(mut a, il, ir)
+        }
+        start_l += k
+        start_r += k
+        if start_l == num_l {
+            l += 64u64
+        }
+        if start_r == num_r {
+            r -= 64u64
+        }
+    }
+
+    // Scalar finish on remaining unpartitioned middle `a[l..r]` (len < 128).
+    let i = l
+    let j = r
+    loop {
+        while i < j && a[i] < pivot {
+            i += 1u64
+        }
+        while i < j && a[j - 1u64] > pivot {
+            j -= 1u64
+        }
+        if i >= j {
+            break
+        }
+        j -= 1u64
+        if i == j {
+            break
+        }
+        swap_u64(mut a, i, j)
+        i += 1u64
+    }
+
+    if i == left {
+        // Every element in `a[left..right]` is `>= pivot`; place one pivot at `left`.
+        for idx in left..right {
+            if a[idx] == pivot {
+                swap_u64(mut a, left, idx)
+                return left + 1u64
+            }
+        }
+        return left + 1u64
+    }
+    if i == right {
+        // Every element in `a[left..right]` is `<= pivot`; place one pivot at `right - 1`.
+        let idx = right
+        while idx > left {
+            idx -= 1u64
+            if a[idx] == pivot {
+                swap_u64(mut a, right - 1u64, idx)
+                return right - 1u64
+            }
+        }
+        return right - 1u64
+    }
+    i
+}
+
+/// Compute `2 * floor(log2(n)) + 4` recursion depth budget for Introselect / Multi-Select.
+priv fn select_depth_limit(n: u64) -> u64 {
+    let bits: u64 = 0u64
+    let x = n
+    while x > 1u64 {
+        x = x >> 1u64
+        bits += 1u64
+    }
+    2u64 * bits + 4u64
+}
+
+/// Partition `a[left..right]` so `a[k]` holds the exact `k`-th smallest key (`a[left..k] <= a[k] <= a[k+1..right]`).
+///
+/// Returns `hi_bound` such that whenever `k + 1 < right`, the `(k + 1)`-th smallest element of
+/// `a[left..right]` is the minimum of `a[(k + 1)..hi_bound]`.
+priv fn introselect_u64(
+    mut a: [u64],
+    left: u64,
+    right: u64,
+    k: u64,
+    max_depth: u64,
+    mut off_l: [u64],
+    mut off_r: [u64],
+) -> u64 {
+    let lo = left
+    let hi = right
+    let hi_bound = right
+    let depth = max_depth
+    while hi - lo > 24u64 {
+        if depth == 0u64 {
+            std.slice.sort(mut a[lo..hi])
+            return if k + 1u64 < hi { k + 2u64 } else { hi_bound }
+        }
+        depth -= 1u64
+        let pivot = choose_pivot_u64(a, lo, hi)
+        let p = partition_block_u64(mut a, lo, hi, pivot, mut off_l, mut off_r)
+        if k < p {
+            if k + 1u64 < p {
+                hi_bound = p
+            } else {
+                hi_bound = hi
+            }
+            hi = p
+        } else {
+            lo = p
+        }
+    }
+    insertion_sort_u64(mut a, lo, hi)
+    if k + 1u64 < hi { k + 2u64 } else { hi_bound }
+}
+
+/// Recursively place all sorted unique target indices `targets[t_lo..t_hi]` into their exact sorted
+/// positions inside `a[left..right]`.
+priv fn multiselect_u64(
+    mut a: [u64],
+    left: u64,
+    right: u64,
+    targets: [u64],
+    t_lo: u64,
+    t_hi: u64,
+    max_depth: u64,
+    mut off_l: [u64],
+    mut off_r: [u64],
+) {
+    if t_lo >= t_hi || right <= left + 1u64 {
+        return
+    }
+    if t_hi - t_lo == 1u64 {
+        let _ = introselect_u64(mut a, left, right, targets[t_lo], max_depth, mut off_l, mut off_r)
+        return
+    }
+    if right - left <= 24u64 {
+        insertion_sort_u64(mut a, left, right)
+        return
+    }
+    if max_depth == 0u64 {
+        std.slice.sort(mut a[left..right])
+        return
+    }
+    let pivot = choose_pivot_u64(a, left, right)
+    let p = partition_block_u64(mut a, left, right, pivot, mut off_l, mut off_r)
+
+    let lo_b = t_lo
+    let hi_b = t_hi
+    while lo_b < hi_b {
+        let m = lo_b + (hi_b - lo_b) / 2u64
+        if targets[m] < p { lo_b = m + 1u64 } else { hi_b = m }
+    }
+    if lo_b > t_lo {
+        multiselect_u64(mut a, left, p, targets, t_lo, lo_b, max_depth - 1u64, mut off_l, mut off_r)
+    }
+    if t_hi > lo_b {
+        multiselect_u64(mut a, p, right, targets, lo_b, t_hi, max_depth - 1u64, mut off_l, mut off_r)
+    }
+}

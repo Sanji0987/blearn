@@ -1,0 +1,382 @@
+namespace blearn.core
+
+// Bit-for-bit parity tests comparing the previous comparison-sort implementations against the
+// radix-sort and Block-Hoare quickselect/multi-select implementations across all required
+// distributions, sizes 0..5000, every switch point, and all error paths.
+
+priv fn ref_sort_val_idx(xs: [f64], stable_ties: bool) -> Vec<ValIdx> fails { Error } {
+    check_finite_slice(xs)?
+    let n = xs.len()
+    let pairs = Vec.with_capacity<ValIdx>(n)
+    for i in 0u64..n {
+        pairs.push(ValIdx { val: xs[i], idx: i })
+    }
+    if stable_ties {
+        pairs.sort_unstable_by { a, b =>
+            if a.val < b.val { .Less }
+            else if a.val > b.val { .Greater }
+            else if a.idx < b.idx { .Less }
+            else if a.idx > b.idx { .Greater }
+            else { .Equal }
+        }
+    } else {
+        pairs.sort_unstable_by { a, b =>
+            if a.val < b.val { .Less }
+            else if a.val > b.val { .Greater }
+            else { .Equal }
+        }
+    }
+    pairs
+}
+
+priv fn ref_argsort_f64(xs: [f64]) -> Vec<u64> fails { Error } {
+    let pairs = ref_sort_val_idx(xs, true)?
+    let out = Vec.with_capacity<u64>(pairs.len())
+    for p in pairs {
+        out.push(p.idx)
+    }
+    out
+}
+
+priv fn ref_rankdata_average(xs: [f64]) -> Vec<f64> fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    let pairs = ref_sort_val_idx(xs, false)?
+    let n = pairs.len()
+    let ranks = Vec.filled<f64>(n, 0.0)
+    let start: u64 = 0u64
+    while start < n {
+        let v = pairs[start].val
+        let end = start + 1u64
+        while end < n && pairs[end].val == v {
+            end += 1u64
+        }
+        let avg_rank = ((start + 1u64).to_f64() + end.to_f64()) * 0.5
+        for k in start..end {
+            ranks[pairs[k].idx] = avg_rank
+        }
+        start = end
+    }
+    ranks
+}
+
+priv fn ref_quantile_from_sorted(sorted: [f64], q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 1u64 {
+        return sorted[0u64]
+    }
+    let pos = q * (n - 1u64).to_f64()
+    let lo_f = pos.floor()
+    let lo = lo_f.to_u64()
+    let hi = pos.ceil().to_u64()
+    if lo == hi {
+        return sorted[lo]
+    }
+    let frac = pos - lo_f
+    let diff = sorted[hi] - sorted[lo]
+    if diff.is_finite() {
+        sorted[lo] + frac * diff
+    } else {
+        (1.0 - frac) * sorted[lo] + frac * sorted[hi]
+    }
+}
+
+priv fn ref_quantile(xs: [f64], q: f64) -> f64 fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    if !q.is_finite() || q < 0.0 || q > 1.0 {
+        fail .BadOption
+    }
+    check_finite_slice(xs)?
+    let sorted = xs.to_vec()
+    std.slice.sort_f64(mut sorted)
+    ref_quantile_from_sorted(sorted, q)
+}
+
+priv fn ref_quantiles(xs: [f64], qs: [f64]) -> Vec<f64> fails { Error } {
+    if xs.len() == 0u64 {
+        fail .Empty
+    }
+    for q in qs {
+        if !q.is_finite() || q < 0.0 || q > 1.0 {
+            fail .BadOption
+        }
+    }
+    check_finite_slice(xs)?
+    let sorted = xs.to_vec()
+    std.slice.sort_f64(mut sorted)
+    let out = Vec.with_capacity<f64>(qs.len())
+    for q in qs {
+        out.push(ref_quantile_from_sorted(sorted, q))
+    }
+    out
+}
+
+/// Generate one of 8 distributions:
+/// 0=random, 1=sorted (with occasional ties), 2=reversed (with occasional ties), 3=all-equal,
+/// 4=heavily tied, 5=-0.0/0.0 mixed, 6=subnormal, 7=1e300.
+@overflow(wrap)
+priv fn gen_dist(kind: u64, n: u64, seed: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    let st = seed ^ (0x9E3779B97F4A7C15u64 * (kind + 1u64)) ^ n
+    for i in 0u64..n {
+        st ^= st << 13u64
+        st ^= st >> 7u64
+        st ^= st << 17u64
+        let v = if kind == 0u64 {
+            let u = ((st >> 11u64).to_f64()) * (1.0 / 9007199254740992.0)
+            (u - 0.5) * 1e6
+        } else if kind == 1u64 {
+            (i / 2u64).to_f64() - (n / 4u64).to_f64()
+        } else if kind == 2u64 {
+            ((n - 1u64 - i) / 2u64).to_f64() - (n / 4u64).to_f64()
+        } else if kind == 3u64 {
+            if (seed & 1u64) == 0u64 { 42.5 } else { -0.0 }
+        } else if kind == 4u64 {
+            ((st & 7u64).to_i64() - 4i64).to_f64() * 0.25
+        } else if kind == 5u64 {
+            let m = st & 3u64
+            if m == 0u64 { -0.0 }
+            else if m == 1u64 { 0.0 }
+            else if m == 2u64 { -0.0 }
+            else { if (st & 4u64) == 0u64 { 1.0 } else { -1.0 } }
+        } else if kind == 6u64 {
+            // IEEE-754 subnormals (positive, negative, and +/-0.0)
+            let mag = (st & 0xFFu64) * 17u64
+            let sign = if (st & 0x100u64) != 0u64 { 0x8000_0000_0000_0000u64 } else { 0u64 }
+            std.f64.from_bits(sign | mag)
+        } else {
+            // Extreme ~1e300 and ~1.7e308 values (both signs)
+            let u = ((st >> 11u64).to_f64()) * (1.0 / 9007199254740992.0)
+            if (i & 1u64) == 0u64 {
+                (u * 2.0 - 1.0) * 1e300
+            } else {
+                (u * 2.0 - 1.0) * 1.7e308
+            }
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn assert_bits_eq(a: f64, b: f64) {
+    assert a.to_bits() == b.to_bits()
+}
+
+priv fn assert_vec_u64_eq(a: [u64], b: [u64]) {
+    assert a.len() == b.len()
+    for i in 0u64..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn assert_vec_f64_bits_eq(a: [f64], b: [f64]) {
+    assert a.len() == b.len()
+    for i in 0u64..a.len() {
+        assert a[i].to_bits() == b[i].to_bits()
+    }
+}
+
+priv fn assert_err_eq(a: Error, b: Error) {
+    match (a, b) {
+        (.Empty, .Empty) => {}
+        (.BadOption, .BadOption) => {}
+        (.NonFinite { index: i1 }, .NonFinite { index: i2 }) => { assert i1 == i2 }
+        (.Shape { expected: e1, actual: a1 }, .Shape { expected: e2, actual: a2 }) => {
+            assert e1 == e2 && a1 == a2
+        }
+        _ => { assert false }
+    }
+}
+
+test "argsort_f64 and rankdata_average bit-for-bit parity across all 8 distributions and switch points" {
+    let sizes = [
+        0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 16u64, 24u64, 25u64, 64u64, 128u64,
+        253u64, 254u64, 255u64, 256u64, 257u64, 258u64, 259u64,
+        512u64, 1024u64, 2048u64, 5000u64,
+    ].to_vec()
+
+    for si in 0u64..sizes.len() {
+        let n = sizes[si]
+        for kind in 0u64..8u64 {
+            let xs = gen_dist(kind, n, 17u64 + si)
+            let got_idx = argsort_f64(xs)?
+            let ref_idx = ref_argsort_f64(xs)?
+            assert_vec_u64_eq(got_idx, ref_idx)
+
+            if n == 0u64 {
+                assert (try rankdata_average(xs)) is .Err(.Empty)
+                assert (try ref_rankdata_average(xs)) is .Err(.Empty)
+            } else {
+                let got_rk = rankdata_average(xs)?
+                let ref_rk = ref_rankdata_average(xs)?
+                assert_vec_f64_bits_eq(got_rk, ref_rk)
+            }
+        }
+    }
+
+    // Explicitly check pure -0.0/0.0 tie stability above and below RADIX_KEY_IDX_THRESHOLD.
+    let zsizes = [2u64, 16u64, 255u64, 256u64, 257u64, 600u64].to_vec()
+    for zi in 0u64..zsizes.len() {
+        let n = zsizes[zi]
+        let zs = Vec.with_capacity<f64>(n)
+        for i in 0u64..n {
+            zs.push(if i % 2u64 == 0u64 { -0.0 } else { 0.0 })
+        }
+        assert_vec_u64_eq(argsort_f64(zs)?, ref_argsort_f64(zs)?)
+        assert_vec_f64_bits_eq(rankdata_average(zs)?, ref_rankdata_average(zs)?)
+
+        // Strict reversed and reversed-with-ties above radix threshold.
+        let rev_strict = Vec.with_capacity<f64>(n)
+        for i in 0u64..n {
+            rev_strict.push((n - i).to_f64())
+        }
+        assert_vec_u64_eq(argsort_f64(rev_strict)?, ref_argsort_f64(rev_strict)?)
+        assert_vec_f64_bits_eq(rankdata_average(rev_strict)?, ref_rankdata_average(rev_strict)?)
+    }
+}
+
+test "quantile and quantiles bit-for-bit parity across all 8 distributions, sizes 0..5000, and switch points" {
+    let sizes = [
+        1u64, 2u64, 3u64, 4u64, 5u64, 8u64, 23u64, 24u64, 25u64, 63u64, 64u64, 65u64,
+        126u64, 127u64, 128u64, 129u64, 130u64,
+        255u64, 256u64, 257u64, 512u64, 1024u64, 2048u64, 5000u64,
+    ].to_vec()
+    let qs_single: [f64; 7] = [0.0, 1e-9, 0.25, 0.5, 0.75, 1.0 - 1e-9, 1.0]
+    let qs_4: [f64; 4] = [0.0, 0.25, 0.5, 1.0]
+    let qs_9 = Vec.with_capacity<f64>(9u64)
+    for i in 0u64..9u64 { qs_9.push((i + 1u64).to_f64() / 10.0) }
+    let qs_20 = Vec.with_capacity<f64>(20u64)
+    for i in 0u64..20u64 { qs_20.push(i.to_f64() / 19.0) }
+
+    for si in 0u64..sizes.len() {
+        let n = sizes[si]
+        for kind in 0u64..8u64 {
+            let xs = gen_dist(kind, n, 91u64 + si)
+            for qi in 0u64..7u64 {
+                let q = qs_single[qi]
+                assert_bits_eq(quantile(xs, q)?, ref_quantile(xs, q)?)
+            }
+            assert_vec_f64_bits_eq(quantiles(xs, [])?, ref_quantiles(xs, [])?)
+            assert_vec_f64_bits_eq(quantiles(xs, [0.5])?, ref_quantiles(xs, [0.5])?)
+            assert_vec_f64_bits_eq(quantiles(xs, qs_4)?, ref_quantiles(xs, qs_4)?)
+            assert_vec_f64_bits_eq(quantiles(xs, qs_9)?, ref_quantiles(xs, qs_9)?)
+            assert_vec_f64_bits_eq(quantiles(xs, qs_20)?, ref_quantiles(xs, qs_20)?)
+        }
+    }
+
+    // Exercise both sides of the query-count and input-size cutoffs.
+    let q_switch_ns = [63u64, 64u64, 65u64, 255u64, 256u64, 257u64, 512u64, 1024u64, 2048u64, 5000u64].to_vec()
+    let q_counts = [7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 32u64, 63u64, 64u64, 65u64, 130u64].to_vec()
+    for si in 0u64..q_switch_ns.len() {
+        let n = q_switch_ns[si]
+        let xs = gen_dist(0u64, n, 777u64 + si)
+        let xt = gen_dist(5u64, n, 888u64 + si)
+        for ci in 0u64..q_counts.len() {
+            let m = q_counts[ci]
+            let qs = Vec.with_capacity<f64>(m)
+            for i in 0u64..m {
+                qs.push((i.to_f64() + 0.37) / m.to_f64())
+            }
+            assert_vec_f64_bits_eq(quantiles(xs, qs)?, ref_quantiles(xs, qs)?)
+            assert_vec_f64_bits_eq(quantiles(xt, qs)?, ref_quantiles(xt, qs)?)
+        }
+    }
+
+    // Extreme-skew pivot-at-min / pivot-at-max inputs exercising Block-Hoare boundary branches.
+    let skew_ns = [25u64, 128u64, 256u64, 500u64, 1000u64].to_vec()
+    let skew_qs: [f64; 5] = [0.0, 0.001, 0.5, 0.999, 1.0]
+    for si in 0u64..skew_ns.len() {
+        let n = skew_ns[si]
+        let almost_lo = Vec.filled<f64>(n, -1.0)
+        almost_lo[n / 3u64] = 1.0
+        let almost_hi = Vec.filled<f64>(n, 1.0)
+        almost_hi[(2u64 * n) / 3u64] = -1.0
+        for qi in 0u64..5u64 {
+            let q = skew_qs[qi]
+            assert_bits_eq(quantile(almost_lo, q)?, ref_quantile(almost_lo, q)?)
+            assert_bits_eq(quantile(almost_hi, q)?, ref_quantile(almost_hi, q)?)
+        }
+        assert_vec_f64_bits_eq(quantiles(almost_lo, skew_qs)?, ref_quantiles(almost_lo, skew_qs)?)
+        assert_vec_f64_bits_eq(quantiles(almost_hi, skew_qs)?, ref_quantiles(almost_hi, skew_qs)?)
+    }
+}
+
+test "sorting and quantile error parity matches old implementations on every failure path" {
+    let empty: [f64; 0] = []
+    assert (try quantile(empty, 0.5)) is .Err(.Empty)
+    assert (try ref_quantile(empty, 0.5)) is .Err(.Empty)
+    assert (try quantiles(empty, [])) is .Err(.Empty)
+    assert (try ref_quantiles(empty, [])) is .Err(.Empty)
+    assert (try rankdata_average(empty)) is .Err(.Empty)
+    assert (try ref_rankdata_average(empty)) is .Err(.Empty)
+
+    let bad_qs: [f64; 5] = [-0.01, 1.01, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    let valid_xs: [f64; 3] = [1.0, 2.0, 3.0]
+    for i in 0u64..5u64 {
+        assert (try quantile(valid_xs, bad_qs[i])) is .Err(.BadOption)
+        assert (try ref_quantile(valid_xs, bad_qs[i])) is .Err(.BadOption)
+        assert (try quantiles(valid_xs, [0.5, bad_qs[i]])) is .Err(.BadOption)
+        assert (try ref_quantiles(valid_xs, [0.5, bad_qs[i]])) is .Err(.BadOption)
+    }
+
+    // NonFinite index parity at first, middle, and last positions below & above switch points.
+    let err_ns = [1u64, 5u64, 128u64, 255u64, 256u64, 257u64, 400u64].to_vec()
+    let nonfin: [f64; 3] = [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    for si in 0u64..err_ns.len() {
+        let n = err_ns[si]
+        let positions = [0u64, n / 2u64, n - 1u64].to_vec()
+        for pi in 0u64..3u64 {
+            let bad_idx = positions[pi]
+            let xs = gen_dist(0u64, n, 55u64 + si + pi)
+            xs[bad_idx] = nonfin[(si + pi) % 3u64]
+
+            match (try argsort_f64(xs), try ref_argsort_f64(xs)) {
+                (.Err(e1), .Err(e2)) => assert_err_eq(e1, e2)
+                _ => assert false
+            }
+            match (try rankdata_average(xs), try ref_rankdata_average(xs)) {
+                (.Err(e1), .Err(e2)) => assert_err_eq(e1, e2)
+                _ => assert false
+            }
+            // Test quantile endpoints (0.0, 1.0) and interior (0.5)
+            let check_qs: [f64; 3] = [0.0, 0.5, 1.0]
+            for qi in 0u64..3u64 {
+                match (try quantile(xs, check_qs[qi]), try ref_quantile(xs, check_qs[qi])) {
+                    (.Err(e1), .Err(e2)) => assert_err_eq(e1, e2)
+                    _ => assert false
+                }
+            }
+            // Test quantiles with empty qs, small qs (multiselect), and large qs (full sort)
+            match (try quantiles(xs, []), try ref_quantiles(xs, [])) {
+                (.Err(e1), .Err(e2)) => assert_err_eq(e1, e2)
+                _ => assert false
+            }
+            match (try quantiles(xs, [0.25, 0.75]), try ref_quantiles(xs, [0.25, 0.75])) {
+                (.Err(e1), .Err(e2)) => assert_err_eq(e1, e2)
+                _ => assert false
+            }
+            let many_qs = Vec.with_capacity<f64>(70u64)
+            for j in 0u64..70u64 { many_qs.push((j + 1u64).to_f64() / 71.0) }
+            match (try quantiles(xs, many_qs), try ref_quantiles(xs, many_qs)) {
+                (.Err(e1), .Err(e2)) => assert_err_eq(e1, e2)
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "selection depth fallback sorts only the active range" {
+    let keys = Vec.with_capacity<u64>(64u64)
+    for i in 0u64..64u64 { keys.push(64u64 - i) }
+    let a = keys.clone()
+    let l = Vec.new<u64>()
+    let r = Vec.new<u64>()
+    let _ = introselect_u64(mut a, 1u64, 63u64, 31u64, 0u64, mut l, mut r)
+    multiselect_u64(mut keys, 1u64, 63u64, [2u64, 31u64], 0u64, 2u64, 0u64, mut l, mut r)
+    assert_vec_u64_eq(a, keys)
+    assert a[0u64] == 64u64 && a[63u64] == 1u64
+    for i in 1u64..63u64 { assert a[i] == i + 1u64 }
+}

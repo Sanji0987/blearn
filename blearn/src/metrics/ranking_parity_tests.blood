@@ -1,0 +1,471 @@
+namespace blearn.metrics
+
+// Bit-for-bit parity tests comparing the previous comparison-sort implementations of spearmanr,
+// roc_auc_score, and unweighted roc_curve against the new radix-sort and split-sort-merge
+// implementations across all 8 distributions, sizes 0..5000, switch points, and error paths.
+
+@derive(Copy)
+priv struct RefValIdx {
+    pub val: f64
+    pub idx: u64
+}
+
+@derive(Copy)
+priv struct RefScoreLabel {
+    pub score: f64
+    pub label: u8
+}
+
+priv fn ref_rankdata(xs: [f64]) -> Vec<f64> fails { blearn.core.Error } {
+    let n = xs.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    blearn.core.check_finite_slice(xs)?
+    let pairs = Vec.with_capacity<RefValIdx>(n)
+    for i in 0u64..n {
+        pairs.push(RefValIdx { val: xs[i], idx: i })
+    }
+    pairs.sort_unstable_by { a, b =>
+        if a.val < b.val { .Less }
+        else if a.val > b.val { .Greater }
+        else { .Equal }
+    }
+    let ranks = Vec.filled<f64>(n, 0.0)
+    let start: u64 = 0u64
+    while start < n {
+        let v = pairs[start].val
+        let end = start + 1u64
+        while end < n && pairs[end].val == v {
+            end += 1u64
+        }
+        let avg_rank = ((start + 1u64).to_f64() + end.to_f64()) * 0.5
+        for k in start..end {
+            ranks[pairs[k].idx] = avg_rank
+        }
+        start = end
+    }
+    ranks
+}
+
+priv fn ref_spearmanr(x: [f64], y: [f64]) -> f64 fails { blearn.core.Error } {
+    let n = x.len()
+    if n != y.len() {
+        fail .Shape { expected: n, actual: y.len() }
+    }
+    if n < 2u64 {
+        fail .BadOption
+    }
+    let rx = ref_rankdata(x)?
+    let ry = ref_rankdata(y)?
+    let mu = (n + 1u64).to_f64() * 0.5
+    pearson_centered_simd(rx, mu, ry, mu)?
+}
+
+priv fn ref_find_binary_labels(y_true: [i64]) -> (i64, i64) fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n < 2u64 {
+        fail .BadOption
+    }
+    let first = y_true[0u64]
+    let has_second = false
+    let second: i64 = 0i64
+    for i in 1u64..n {
+        let lbl = y_true[i]
+        if lbl != first {
+            if !has_second {
+                second = lbl
+                has_second = true
+            } else if lbl != second {
+                // More than 2 distinct labels -> not binary.
+                fail .BadOption
+            }
+        }
+    }
+    if !has_second {
+        fail .BadOption
+    }
+    if first < second { (first, second) } else { (second, first) }
+}
+
+priv fn ref_roc_auc_score(y_true: [i64], y_score: [f64]) -> f64 fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n != y_score.len() {
+        fail .Shape { expected: n, actual: y_score.len() }
+    }
+    let (_, pos_label) = ref_find_binary_labels(y_true)?
+    let pairs = Vec.with_capacity<RefScoreLabel>(n)
+    let n_pos: u64 = 0u64
+    let n_neg: u64 = 0u64
+    for i in 0u64..n {
+        let s = y_score[i]
+        if !s.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        if y_true[i] == pos_label {
+            n_pos += 1u64
+            pairs.push(RefScoreLabel { score: s, label: 1u8 })
+        } else {
+            n_neg += 1u64
+            pairs.push(RefScoreLabel { score: s, label: 0u8 })
+        }
+    }
+    pairs.sort_unstable_by { a, b =>
+        if a.score < b.score { .Less }
+        else if a.score > b.score { .Greater }
+        else { .Equal }
+    }
+    let neg_below: u64 = 0u64
+    let concordant_ns = blearn.core.NeumaierSum.new()
+    let start: u64 = 0u64
+    while start < n {
+        let s = pairs[start].score
+        let end = start
+        let pos_g: u64 = 0u64
+        let neg_g: u64 = 0u64
+        while end < n && pairs[end].score == s {
+            if pairs[end].label == 1u8 { pos_g += 1u64 } else { neg_g += 1u64 }
+            end += 1u64
+        }
+        concordant_ns.add(pos_g.to_f64() * (neg_below.to_f64() + 0.5 * neg_g.to_f64()))
+        neg_below += neg_g
+        start = end
+    }
+    (concordant_ns.finish() / (n_pos.to_f64() * n_neg.to_f64())).clamp(0.0, 1.0)
+}
+
+priv fn ref_roc_curve(
+    y_true: [i64],
+    y_score: [f64],
+    sample_weight: Option<[f64]>,
+) -> RocCurve fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n != y_score.len() {
+        fail .Shape { expected: n, actual: y_score.len() }
+    }
+    let (_, pos_label) = ref_find_binary_labels(y_true)?
+    if sample_weight is .Some(sw) {
+        if sw.len() != n {
+            fail .Shape { expected: n, actual: sw.len() }
+        }
+    }
+
+    let max_pos_w = 0.0
+    let max_neg_w = 0.0
+    for i in 0u64..n {
+        let s = y_score[i]
+        if !s.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        let w = match sample_weight {
+            .None => 1.0
+            .Some(sw) => {
+                let wi = sw[i]
+                if !wi.is_finite() {
+                    fail .NonFinite { index: i }
+                }
+                if wi < 0.0 {
+                    fail .BadOption
+                }
+                wi
+            }
+        }
+        if w > 0.0 {
+            if y_true[i] == pos_label {
+                if w > max_pos_w { max_pos_w = w }
+            } else {
+                if w > max_neg_w { max_neg_w = w }
+            }
+        }
+    }
+    if max_pos_w <= 0.0 || max_neg_w <= 0.0 {
+        fail .BadOption
+    }
+
+    let pairs = Vec.with_capacity<WeightedScoreLabel>(n)
+    for i in 0u64..n {
+        let w = match sample_weight {
+            .None => 1.0
+            .Some(sw) => sw[i]
+        }
+        if w > 0.0 {
+            if y_true[i] == pos_label {
+                pairs.push(WeightedScoreLabel { score: y_score[i], weight: w / max_pos_w, label: 1u8 })
+            } else {
+                pairs.push(WeightedScoreLabel { score: y_score[i], weight: w / max_neg_w, label: 0u8 })
+            }
+        }
+    }
+
+    // Sort descending by score so cumulative sums trace thresholds from +Inf down to min(score).
+    pairs.sort_unstable_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    // Single sorted compensated sweep: final cumulative TP/FP ARE the exact total_pos/total_neg.
+    let raw_fp = Vec.new<f64>()
+    let raw_tp = Vec.new<f64>()
+    let thresholds = Vec.new<f64>()
+    raw_fp.push(0.0)
+    raw_tp.push(0.0)
+    thresholds.push(std.f64.INFINITY)
+
+    let m = pairs.len()
+    let cum_tp_ns = blearn.core.NeumaierSum.new()
+    let cum_fp_ns = blearn.core.NeumaierSum.new()
+    let start: u64 = 0u64
+    while start < m {
+        let s = pairs[start].score
+        let end = start
+        while end < m && pairs[end].score == s {
+            if pairs[end].label == 1u8 {
+                cum_tp_ns.add(pairs[end].weight)
+            } else {
+                cum_fp_ns.add(pairs[end].weight)
+            }
+            end += 1u64
+        }
+        raw_fp.push(cum_fp_ns.finish())
+        raw_tp.push(cum_tp_ns.finish())
+        thresholds.push(s)
+        start = end
+    }
+
+    let k = raw_fp.len()
+    let last = k - 1u64
+    let total_neg = raw_fp[last]
+    let total_pos = raw_tp[last]
+
+    let fpr = Vec.with_capacity<f64>(k)
+    let tpr = Vec.with_capacity<f64>(k)
+    fpr.push(0.0)
+    tpr.push(0.0)
+    let prev_f = 0.0
+    let prev_t = 0.0
+    for g in 1u64..last {
+        let f = (raw_fp[g] / total_neg).clamp(0.0, 1.0)
+        let t = (raw_tp[g] / total_pos).clamp(0.0, 1.0)
+        if f < prev_f { f = prev_f }
+        if t < prev_t { t = prev_t }
+        fpr.push(f)
+        tpr.push(t)
+        prev_f = f
+        prev_t = t
+    }
+    if last > 0u64 {
+        fpr.push(1.0)
+        tpr.push(1.0)
+    }
+
+    RocCurve { fpr: move fpr, tpr: move tpr, thresholds: move thresholds }
+}
+
+priv fn ref_roc_curve_unweighted(y_true: [i64], y_score: [f64]) -> RocCurve fails { blearn.core.Error } {
+    ref_roc_curve(y_true, y_score, .None)?
+}
+
+@overflow(wrap)
+priv fn gen_metric_dist(kind: u64, n: u64, seed: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    let st = seed ^ (0x9E3779B97F4A7C15u64 * (kind + 1u64)) ^ n
+    for i in 0u64..n {
+        st ^= st << 13u64
+        st ^= st >> 7u64
+        st ^= st << 17u64
+        let v = if kind == 0u64 {
+            let u = ((st >> 11u64).to_f64()) * (1.0 / 9007199254740992.0)
+            (u - 0.5) * 1e6
+        } else if kind == 1u64 {
+            (i / 2u64).to_f64() - (n / 4u64).to_f64()
+        } else if kind == 2u64 {
+            ((n - 1u64 - i) / 2u64).to_f64() - (n / 4u64).to_f64()
+        } else if kind == 3u64 {
+            42.5
+        } else if kind == 4u64 {
+            ((st & 7u64).to_i64() - 4i64).to_f64() * 0.25
+        } else if kind == 5u64 {
+            let m = st & 3u64
+            if m == 0u64 { -0.0 }
+            else if m == 1u64 { 0.0 }
+            else if m == 2u64 { -0.0 }
+            else { if (st & 4u64) == 0u64 { 1.0 } else { -1.0 } }
+        } else if kind == 6u64 {
+            let mag = (st & 0xFFu64) * 17u64
+            let sign = if (st & 0x100u64) != 0u64 { 0x8000_0000_0000_0000u64 } else { 0u64 }
+            std.f64.from_bits(sign | mag)
+        } else {
+            let u = ((st >> 11u64).to_f64()) * (1.0 / 9007199254740992.0)
+            (u * 2.0 - 1.0) * (if i % 2u64 == 0u64 { 1e300 } else { 1.7e308 })
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn assert_metric_err_eq(a: blearn.core.Error, b: blearn.core.Error) {
+    match (a, b) {
+        (.Empty, .Empty) => {}
+        (.BadOption, .BadOption) => {}
+        (.NonFinite { index: i1 }, .NonFinite { index: i2 }) => { assert i1 == i2 }
+        (.Shape { expected: e1, actual: a1 }, .Shape { expected: e2, actual: a2 }) => {
+            assert e1 == e2 && a1 == a2
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn assert_roc_curve_parity(got: RocCurve, want: RocCurve) {
+    assert got.fpr.len() == want.fpr.len()
+    assert got.tpr.len() == want.tpr.len()
+    assert got.thresholds.len() == want.thresholds.len()
+    for i in 0u64..got.fpr.len() {
+        assert got.fpr[i].to_bits() == want.fpr[i].to_bits()
+        assert got.tpr[i].to_bits() == want.tpr[i].to_bits()
+        assert got.thresholds[i].to_bits() == want.thresholds[i].to_bits()
+    }
+}
+
+test "spearmanr, roc_auc_score, and unweighted roc_curve parity across all 8 distributions and sizes 0..5000" {
+    let sizes = [
+        0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 16u64, 64u64, 128u64,
+        254u64, 255u64, 256u64, 257u64, 258u64,
+        512u64, 1023u64, 1024u64, 1025u64, 2046u64, 2047u64, 2048u64, 2049u64, 2050u64, 5000u64,
+    ].to_vec()
+
+    for si in 0u64..sizes.len() {
+        let n = sizes[si]
+        let labels = Vec.with_capacity<i64>(n)
+        for i in 0u64..n {
+            // Alternate arbitrary binary labels [2, 4] and [-1, 1] and extreme imbalance.
+            let mode = si % 3u64
+            if mode == 0u64 {
+                labels.push(if i % 2u64 == 0u64 { 0i64 } else { 1i64 })
+            } else if mode == 1u64 {
+                labels.push(if i % 3u64 == 0u64 { 4i64 } else { 2i64 })
+            } else {
+                labels.push(if i == 0u64 { 1i64 } else { -1i64 })
+            }
+        }
+
+        for kind in 0u64..8u64 {
+            let x = gen_metric_dist(kind, n, 31u64 + si)
+            let y = gen_metric_dist((kind + 1u64) % 8u64, n, 73u64 + si)
+
+            // Spearman bit-for-bit parity (including constant -> BadOption)
+            match (try spearmanr(x, y), try ref_spearmanr(x, y)) {
+                (.Ok(v1), .Ok(v2)) => { assert v1.to_bits() == v2.to_bits() }
+                (.Err(e1), .Err(e2)) => assert_metric_err_eq(e1, e2)
+                _ => assert false
+            }
+
+            // ROC AUC bit-for-bit parity
+            match (try roc_auc_score(labels, x), try ref_roc_auc_score(labels, x)) {
+                (.Ok(v1), .Ok(v2)) => { assert v1.to_bits() == v2.to_bits() }
+                (.Err(e1), .Err(e2)) => assert_metric_err_eq(e1, e2)
+                _ => assert false
+            }
+
+            // Unweighted ROC curve parity
+            match (try roc_curve(labels, x, .None), try ref_roc_curve_unweighted(labels, x)) {
+                (.Ok(c1), .Ok(c2)) => assert_roc_curve_parity(c1, c2)
+                (.Err(e1), .Err(e2)) => assert_metric_err_eq(e1, e2)
+                _ => assert false
+            }
+        }
+    }
+
+    // Mixed signs compare equal, but the original unstable sort determines the threshold bits.
+    assert_roc_curve_parity(roc_curve([0i64, 1i64], [-0.0, 0.0], .None)?,
+        ref_roc_curve_unweighted([0i64, 1i64], [-0.0, 0.0])?)
+    assert_roc_curve_parity(roc_curve([0i64, 1i64], [0.0, -0.0], .None)?,
+        ref_roc_curve_unweighted([0i64, 1i64], [0.0, -0.0])?)
+
+    // Pure -0.0 and pure +0.0 inputs must preserve exact sign bits in roc_curve thresholds.
+    let lab2: [i64; 4] = [0i64, 1i64, 0i64, 1i64]
+    let neg_z: [f64; 4] = [-0.0, -0.0, -0.0, -0.0]
+    let c_neg = roc_curve(lab2, neg_z, .None)?
+    assert c_neg.thresholds.len() == 2u64
+    assert c_neg.thresholds[1u64].to_bits() == (-0.0f64).to_bits()
+    let pos_z: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let c_pos = roc_curve(lab2, pos_z, .None)?
+    assert c_pos.thresholds.len() == 2u64
+    assert c_pos.thresholds[1u64].to_bits() == (0.0f64).to_bits()
+}
+
+test "ROC class sizes, tied-score counts and fallback boundaries match the joint sort" {
+    for size in [23u64, 24u64, 25u64, 1023u64, 1024u64, 1025u64, 4095u64, 4096u64, 4097u64] {
+        let n = size * 2u64
+        let labels = Vec.with_capacity<i64>(n)
+        for i in 0u64..n { labels.push((i % 2u64).to_i64()) }
+        for k in [1u64, 8u64, 127u64, 128u64, 129u64, 8192u64] {
+            let x = Vec.with_capacity<f64>(n)
+            for i in 0u64..n {
+                x.push(((i * 37u64) % k).to_f64() - 3.0)
+            }
+            assert roc_auc_score(labels, x)?.to_bits() == ref_roc_auc_score(labels, x)?.to_bits()
+            assert_roc_curve_parity(roc_curve(labels, x, .None)?, ref_roc_curve_unweighted(labels, x)?)
+        }
+    }
+}
+
+test "spearmanr, roc_auc_score, and roc_curve error parity matches old implementations" {
+    // Shape mismatches
+    assert (try spearmanr([1.0, 2.0], [1.0])) is .Err(.Shape { expected: 2u64, actual: 1u64 })
+    assert (try ref_spearmanr([1.0, 2.0], [1.0])) is .Err(.Shape { expected: 2u64, actual: 1u64 })
+    assert (try roc_auc_score([0i64, 1i64], [0.5])) is .Err(.Shape { expected: 2u64, actual: 1u64 })
+    assert (try ref_roc_auc_score([0i64, 1i64], [0.5])) is .Err(.Shape { expected: 2u64, actual: 1u64 })
+    assert (try roc_curve([0i64, 1i64], [0.5], .None)) is .Err(.Shape { expected: 2u64, actual: 1u64 })
+    assert (try ref_roc_curve_unweighted([0i64, 1i64], [0.5])) is .Err(.Shape { expected: 2u64, actual: 1u64 })
+
+    // Invalid label counts (1 distinct, 3 distinct)
+    let one_lbl: [i64; 4] = [5i64, 5i64, 5i64, 5i64]
+    let three_lbl: [i64; 4] = [0i64, 1i64, 2i64, 1i64]
+    let sc4: [f64; 4] = [0.1, 0.2, 0.3, 0.4]
+    assert (try roc_auc_score(one_lbl, sc4)) is .Err(.BadOption)
+    assert (try ref_roc_auc_score(one_lbl, sc4)) is .Err(.BadOption)
+    assert (try roc_auc_score(three_lbl, sc4)) is .Err(.BadOption)
+    assert (try ref_roc_auc_score(three_lbl, sc4)) is .Err(.BadOption)
+    assert (try roc_curve(one_lbl, sc4, .None)) is .Err(.BadOption)
+    assert (try ref_roc_curve_unweighted(one_lbl, sc4)) is .Err(.BadOption)
+    assert (try roc_curve(three_lbl, sc4, .None)) is .Err(.BadOption)
+    assert (try ref_roc_curve_unweighted(three_lbl, sc4)) is .Err(.BadOption)
+
+    // NonFinite index parity at first, middle, last around radix threshold
+    let err_ns = [4u64, 255u64, 256u64, 257u64, 300u64].to_vec()
+    let nonfin: [f64; 3] = [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    for si in 0u64..err_ns.len() {
+        let n = err_ns[si]
+        let lab = Vec.with_capacity<i64>(n)
+        for i in 0u64..n { lab.push(if i % 2u64 == 0u64 { 0i64 } else { 1i64 }) }
+        let positions = [0u64, n / 2u64, n - 1u64].to_vec()
+        for pi in 0u64..3u64 {
+            let bad_idx = positions[pi]
+            let xs = gen_metric_dist(0u64, n, 11u64 + si + pi)
+            let ys = gen_metric_dist(0u64, n, 22u64 + si + pi)
+            xs[bad_idx] = nonfin[(si + pi) % 3u64]
+
+            match (try spearmanr(xs, ys), try ref_spearmanr(xs, ys)) {
+                (.Err(e1), .Err(e2)) => assert_metric_err_eq(e1, e2)
+                _ => assert false
+            }
+            match (try spearmanr(ys, xs), try ref_spearmanr(ys, xs)) {
+                (.Err(e1), .Err(e2)) => assert_metric_err_eq(e1, e2)
+                _ => assert false
+            }
+            match (try roc_auc_score(lab, xs), try ref_roc_auc_score(lab, xs)) {
+                (.Err(e1), .Err(e2)) => assert_metric_err_eq(e1, e2)
+                _ => assert false
+            }
+            match (try roc_curve(lab, xs, .None), try ref_roc_curve_unweighted(lab, xs)) {
+                (.Err(e1), .Err(e2)) => assert_metric_err_eq(e1, e2)
+                _ => assert false
+            }
+        }
+    }
+}

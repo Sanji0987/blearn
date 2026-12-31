@@ -1,12 +1,6 @@
 namespace blearn.metrics
 
 @derive(Copy)
-priv struct ScoreLabel {
-    pub score: f64
-    pub label: u8
-}
-
-@derive(Copy)
 priv struct WeightedScoreLabel {
     pub score: f64
     pub weight: f64
@@ -40,96 +34,240 @@ pub enum Average {
     Micro
 }
 
-/// Extract the exact 2 distinct binary labels `(neg_label, pos_label)` with `neg_label < pos_label`.
-priv fn find_binary_labels(y_true: [i64]) -> (i64, i64) fails { blearn.core.Error } {
+/// Extract the exact 2 distinct binary labels `(neg_label, pos_label)` and their sample counts
+/// `(n_neg, n_pos)` with `neg_label < pos_label`.
+priv fn find_binary_labels_counted(y_true: [i64]) -> (i64, i64, u64, u64) fails { blearn.core.Error } {
     let n = y_true.len()
     if n < 2u64 {
         fail .BadOption
     }
     let first = y_true[0u64]
+    let count_first: u64 = 1u64
     let has_second = false
     let second: i64 = 0i64
     for i in 1u64..n {
         let lbl = y_true[i]
-        if lbl != first {
-            if !has_second {
-                second = lbl
-                has_second = true
-            } else if lbl != second {
-                // More than 2 distinct labels -> not binary.
-                fail .BadOption
-            }
+        if lbl == first {
+            count_first += 1u64
+        } else if !has_second {
+            second = lbl
+            has_second = true
+        } else if lbl != second {
+            // More than 2 distinct labels -> not binary.
+            fail .BadOption
         }
     }
     if !has_second {
         fail .BadOption
     }
-    if first < second { (first, second) } else { (second, first) }
+    let count_second = n - count_first
+    if first < second {
+        (first, second, count_first, count_second)
+    } else {
+        (second, first, count_second, count_first)
+    }
 }
 
-/// Binary Area Under the ROC Curve (matches `sklearn.metrics.roc_auc_score`).
-///
-/// Supports arbitrary valid binary integer labels (e.g., `[0, 1]`, `[-1, 1]`, `[2, 4]`),
-/// treating the greater label as positive. Fails `Error.BadOption` if fewer or more than
-/// two distinct labels are present.
-pub fn roc_auc_score(y_true: [i64], y_score: [f64]) -> f64 fails { blearn.core.Error } {
-    let n = y_true.len()
-    if n != y_score.len() {
-        fail .Shape { expected: n, actual: y_score.len() }
-    }
-    let (_, pos_label) = find_binary_labels(y_true)?
+/// Extract the exact 2 distinct binary labels `(neg_label, pos_label)` with `neg_label < pos_label`.
+priv fn find_binary_labels(y_true: [i64]) -> (i64, i64) fails { blearn.core.Error } {
+    let (neg_label, pos_label, _, _) = find_binary_labels_counted(y_true)?
+    (neg_label, pos_label)
+}
 
-    let pairs = Vec.with_capacity<ScoreLabel>(n)
-    let n_pos: u64 = 0u64
-    let n_neg: u64 = 0u64
+priv fn insertion_sort_f64(mut a: [f64], left: u64, right: u64) {
+    if right <= left + 1u64 {
+        return
+    }
+    for i in (left + 1u64)..right {
+        let key = a[i]
+        let j = i
+        while j > left && a[j - 1u64] > key {
+            a[j] = a[j - 1u64]
+            j -= 1u64
+        }
+        a[j] = key
+    }
+}
+
+/// Zero-closure in-place introsort for small finite `f64` slices (`n < 1024`), avoiding
+/// `std.slice.sort_f64`'s histogram setup overhead on small positive/negative partitions.
+priv fn quicksort_f64_small(mut a: [f64], left: u64, right: u64, depth: u64) {
+    let lo = left
+    let hi = right
+    let d = depth
+    while hi - lo > 24u64 {
+        if d == 0u64 {
+            std.slice.sort_f64(mut a[lo..hi])
+            return
+        }
+        d -= 1u64
+        let mid = lo + (hi - lo) / 2u64
+        let x = a[lo]
+        let y = a[mid]
+        let z = a[hi - 1u64]
+        let pivot = if x < y {
+            if y < z { y } else if x < z { z } else { x }
+        } else {
+            if x < z { x } else if y < z { z } else { y }
+        }
+        let i = lo
+        let j = hi
+        loop {
+            while i < j && a[i] < pivot {
+                i += 1u64
+            }
+            while i < j && a[j - 1u64] > pivot {
+                j -= 1u64
+            }
+            if i >= j {
+                break
+            }
+            j -= 1u64
+            if i == j {
+                break
+            }
+            let tmp = a[i]
+            a[i] = a[j]
+            a[j] = tmp
+            i += 1u64
+        }
+        // The median of three distinct positions guarantees a nonempty split.
+        let p = i
+        if p - lo < hi - p {
+            quicksort_f64_small(mut a, lo, p, d)
+            lo = p
+        } else {
+            quicksort_f64_small(mut a, p, hi, d)
+            hi = p
+        }
+    }
+    insertion_sort_f64(mut a, lo, hi)
+}
+
+// Try counting sort for heavily tied scores. Stop after 128 distinct scores
+// or a short collision chain. The input stays untouched until the scan succeeds.
+@overflow(wrap)
+priv fn score_bucket(score: f64) -> u64 {
+    let b = score.to_bits()
+    ((b ^ (b >> 32u64)) * 0x9e3779b97f4a7c15u64) >> 55u64
+}
+
+priv fn count_sort_scores(mut xs: [f64]) -> bool {
+    let keys = Vec.filled<f64>(512u64, 0.0)
+    let counts = Vec.filled<u64>(512u64, 0u64)
+    let distinct = Vec.with_capacity<f64>(128u64)
+    for s in xs {
+        let start = score_bucket(s)
+        let j = start
+        while counts[j] != 0u64 && keys[j].to_bits() != s.to_bits() {
+            j = (j + 1u64) & 511u64
+            if j == ((start + 8u64) & 511u64) { return false }
+        }
+        if counts[j] == 0u64 {
+            if distinct.len() == 128u64 { return false }
+            keys[j] = s
+            distinct.push(s)
+        }
+        counts[j] += 1u64
+    }
+    let size = distinct.len()
+    quicksort_f64_small(mut distinct, 0u64, size, 24u64)
+    let i = 0u64
+    for s in distinct {
+        let j = score_bucket(s)
+        while keys[j].to_bits() != s.to_bits() {
+            j = (j + 1u64) & 511u64
+        }
+        for _ in 0u64..counts[j] {
+            xs[i] = s
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Small partitions avoid histogram setup. Larger ones use radix sort unless
+/// repeated scores can be counted directly.
+priv fn sort_f64_scores_asc(mut xs: [f64]) {
+    let n = xs.len()
+    if n < 1024u64 {
+        quicksort_f64_small(mut xs, 0u64, n, 24u64)
+    } else if n < 4096u64 || !count_sort_scores(mut xs) {
+        std.slice.sort_f64(mut xs)
+    }
+}
+
+/// Split finite binary scores into separate ascending-sorted positive and negative score vectors.
+priv fn split_and_sort_binary_scores(
+    y_true: [i64],
+    y_score: [f64],
+    pos_label: i64,
+    n_pos: u64,
+    n_neg: u64,
+) -> (Vec<f64>, Vec<f64>) fails { blearn.core.Error } {
+    let pos = Vec.with_capacity<f64>(n_pos)
+    let neg = Vec.with_capacity<f64>(n_neg)
+    let n = y_true.len()
     for i in 0u64..n {
         let s = y_score[i]
         if !s.is_finite() {
             fail .NonFinite { index: i }
         }
         if y_true[i] == pos_label {
-            n_pos += 1u64
-            pairs.push(ScoreLabel { score: s, label: 1u8 })
+            pos.push(s)
         } else {
-            n_neg += 1u64
-            pairs.push(ScoreLabel { score: s, label: 0u8 })
+            neg.push(s)
         }
     }
+    sort_f64_scores_asc(mut pos)
+    sort_f64_scores_asc(mut neg)
+    (move pos, move neg)
+}
 
-    pairs.sort_unstable_by { a, b =>
-        if a.score < b.score {
-            .Less
-        } else if a.score > b.score {
-            .Greater
-        } else {
-            .Equal
-        }
+/// Binary Area Under the ROC Curve (matches `sklearn.metrics.roc_auc_score`).
+///
+/// Supports arbitrary valid binary integer labels (e.g., `[0, 1]`, `[-1, 1]`, `[2, 4]`),
+/// treating the greater label as positive. Splits positive and negative scores, sorts each
+/// independently, and merges them in ascending order with exact cross-class tie handling.
+pub fn roc_auc_score(y_true: [i64], y_score: [f64]) -> f64 fails { blearn.core.Error } {
+    let n = y_true.len()
+    if n != y_score.len() {
+        fail .Shape { expected: n, actual: y_score.len() }
     }
+    let (_, pos_label, n_neg, n_pos) = find_binary_labels_counted(y_true)?
+    let (pos, neg) = split_and_sort_binary_scores(y_true, y_score, pos_label, n_pos, n_neg)?
 
-    let neg_below: u64 = 0u64
+    let pi: u64 = 0u64
+    let ni: u64 = 0u64
+    // All half-integer terms, including their sum, are exact up to 2^52 pairs.
+    // Beyond that bound keep the previous compensated summation order.
+    let exact = n_pos <= (1u64 << 52u64) / n_neg
+    let twice_conc: u64 = 0u64
     let concordant_ns = blearn.core.NeumaierSum.new()
-    let start: u64 = 0u64
-    while start < n {
-        let s = pairs[start].score
-        let end = start
-        let pos_g: u64 = 0u64
-        let neg_g: u64 = 0u64
-        while end < n && pairs[end].score == s {
-            if pairs[end].label == 1u8 {
-                pos_g += 1u64
-            } else {
-                neg_g += 1u64
-            }
-            end += 1u64
+    while pi < n_pos {
+        let ps = pos[pi]
+        while ni < n_neg && neg[ni] < ps {
+            ni += 1u64
         }
-        let pf = pos_g.to_f64()
-        let nf = neg_g.to_f64()
-        concordant_ns.add(pf * (neg_below.to_f64() + 0.5 * nf))
-        neg_below += neg_g
-        start = end
+        let p_start = pi
+        pi += 1u64
+        while pi < n_pos && pos[pi] == ps {
+            pi += 1u64
+        }
+        let pos_g = pi - p_start
+        let neg_below = ni
+        while ni < n_neg && neg[ni] == ps {
+            ni += 1u64
+        }
+        let neg_g = ni - neg_below
+        if exact {
+            twice_conc += pos_g * (2u64 * neg_below + neg_g)
+        } else {
+            concordant_ns.add(pos_g.to_f64() * (neg_below.to_f64() + 0.5 * neg_g.to_f64()))
+        }
     }
-
-    (concordant_ns.finish() / (n_pos.to_f64() * n_neg.to_f64())).clamp(0.0, 1.0)
+    let concordant = if exact { twice_conc.to_f64() * 0.5 } else { concordant_ns.finish() }
+    (concordant / (n_pos.to_f64() * n_neg.to_f64())).clamp(0.0, 1.0)
 }
 
 /// Sample-weighted binary ROC AUC matching `sklearn.metrics.roc_auc_score(..., sample_weight=...)`.
@@ -240,10 +378,64 @@ pub fn roc_auc_score_weighted(
     (concordant_ns.finish() / (total_pos_w * total_neg_w)).clamp(0.0, 1.0)
 }
 
+/// Unweighted binary ROC curve via split-sort-merge of positive and negative scores.
+priv fn roc_curve_unweighted(y_true: [i64], y_score: [f64]) -> RocCurve fails { blearn.core.Error } {
+    let (_, pos_label, n_neg, n_pos) = find_binary_labels_counted(y_true)?
+    let (pos, neg) = split_and_sort_binary_scores(y_true, y_score, pos_label, n_pos, n_neg)?
+
+    let fpr = Vec.new<f64>()
+    let tpr = Vec.new<f64>()
+    let thresholds = Vec.new<f64>()
+    fpr.push(0.0)
+    tpr.push(0.0)
+    thresholds.push(std.f64.INFINITY)
+
+    let total_pos = n_pos.to_f64()
+    let total_neg = n_neg.to_f64()
+    let pi = n_pos
+    let ni = n_neg
+    while pi > 0u64 || ni > 0u64 {
+        let s = if pi == 0u64 {
+            neg[ni - 1u64]
+        } else if ni == 0u64 {
+            pos[pi - 1u64]
+        } else {
+            let ps = pos[pi - 1u64]
+            let ns = neg[ni - 1u64]
+            if ps > ns { ps } else { ns }
+        }
+        while pi > 0u64 && pos[pi - 1u64] == s {
+            pi -= 1u64
+        }
+        while ni > 0u64 && neg[ni - 1u64] == s {
+            ni -= 1u64
+        }
+        thresholds.push(s)
+        fpr.push((n_neg - ni).to_f64() / total_neg)
+        tpr.push((n_pos - pi).to_f64() / total_pos)
+    }
+
+    RocCurve { fpr: move fpr, tpr: move tpr, thresholds: move thresholds }
+}
+
+// A mixed zero tie is the sole case where equal finite scores differ in bits.
+// Only the original joint sort reproduces the sign of its first threshold.
+priv fn mixed_zero_signs(scores: [f64]) -> bool {
+    let neg = false
+    let pos = false
+    for s in scores {
+        if s == 0.0 {
+            if s.to_bits() == 0u64 { pos = true } else { neg = true }
+            if neg && pos { return true }
+        }
+    }
+    false
+}
+
 /// Compute the binary ROC curve (`fpr`, `tpr`, `thresholds`) matching `sklearn.metrics.roc_curve`
 /// (`drop_intermediate=False`, arbitrary binary labels with greater label treated as positive).
 ///
-/// Uses consistent sorted Neumaier compensated accumulation for both prefix sums and totals,
+/// Uses integer counts for the split merge and Neumaier sums for the joint sort,
 /// guaranteeing monotone curves in `[0.0, 1.0]` with exact `0.0` and `1.0` endpoints.
 pub fn roc_curve(
     y_true: [i64],
@@ -253,6 +445,9 @@ pub fn roc_curve(
     let n = y_true.len()
     if n != y_score.len() {
         fail .Shape { expected: n, actual: y_score.len() }
+    }
+    if sample_weight is .None && !mixed_zero_signs(y_score) {
+        return roc_curve_unweighted(y_true, y_score)?
     }
     let (_, pos_label) = find_binary_labels(y_true)?
     if sample_weight is .Some(sw) {
