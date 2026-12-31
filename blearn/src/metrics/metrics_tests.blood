@@ -434,13 +434,13 @@ test "weighted MAE, MSE, and R2 handle extreme exponents, subnormals, and mismat
     assert approx_eq(r2_scaled_off, 0.75, 0.0, 1e-12)
     let r2_sub = r2_score_weighted([sub, 0.0], [0.0, 0.0], [1.0, 1.0], R2Options {})?
     assert approx_eq(r2_sub, -1.0, 0.0, 1e-12)
-    // Subnormal near-zero R²: unweighted mean correction must match unit-weighted R²
-    let y_sub4: [f64; 4] = [-3e-323, 3e-323, -4.4e-323, 2.5e-323]
-    let p_sub4: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    let w_unit4: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
-    let r2_sub4_unw = r2_score(y_sub4, p_sub4)?
-    let r2_sub4_w = r2_score_weighted(y_sub4, p_sub4, w_unit4, R2Options {})?
-    assert approx_eq(r2_sub4_unw, r2_sub4_w, 1e-12, 1e-12)
+    // Subnormal near-zero R²: the mean of y is not representable, so the mean correction matters.
+    // In units of 5e-324, y = [-1, 0, 5] and pred = 0 give exactly 1 - 26 / (62 / 3) = -8/31.
+    let y_sub3: [f64; 3] = [-5e-324, 0.0, 2.5e-323]
+    let p_sub3: [f64; 3] = [0.0, 0.0, 0.0]
+    let w_unit3: [f64; 3] = [1.0, 1.0, 1.0]
+    assert approx_eq(r2_score(y_sub3, p_sub3)?, -8.0 / 31.0, 1e-12, 0.0)
+    assert approx_eq(r2_score_weighted(y_sub3, p_sub3, w_unit3, R2Options {})?, -8.0 / 31.0, 1e-12, 0.0)
     let r2_opp = r2_score_weighted([1.5e308, -1.5e308], [0.75e308, -0.75e308], [1.0, 1.0], R2Options {})?
     assert approx_eq(r2_opp, 0.75, 0.0, 1e-12)
 

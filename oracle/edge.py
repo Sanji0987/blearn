@@ -111,7 +111,9 @@ for i, (kd, k, n, lab) in enumerate(meta):
     ok = len(a) == n and np.array_equal(a, b) and set(a) == set(range(k)); differ += not np.array_equal(a, c); cnt = np.bincount(a.astype(int), minlength=k)
     if kd == 0: ok &= np.ptp(cnt) <= 1
     if kd == 1: ok &= all(np.ptp(np.bincount(a[lab == v].astype(int), minlength=k)) <= 1 for v in set(lab))
-    if kd == 2: ok &= all(len(set(a[lab == v])) == 1 for v in set(lab))
+    if kd == 2:
+        ok &= all(len(set(a[lab == v])) == 1 for v in set(lab))
+        ok &= np.ptp([len(set(lab[a == q])) for q in range(k)]) <= 1          # groups shared out evenly, like sklearn
     if not ok: f.append(('kind', kd, 'k', k, 'counts', cnt))
 report('shuffled splits: complete, balanced, repeatable, no leaks', len(meta), f); report('shuffled splits: another seed gives another split', len(meta), [] if differ > .9 * len(meta) else [(differ,)])
 # 5. views with gaps between columns must equal a compact copy, whatever is in the gaps

@@ -94,6 +94,7 @@ for _ in range(N):                                                              
     n = size(); k, t = values(n); s = float(np.ptp(t)) or abs(float(t[0])) or 1.; w = weights(n)
     p = t + nr.normal(size=n) * s * rng.choice([0, 1e-8, .1, 1, 100])
     if rng.random() < .15: p = np.full(n, np.average(t, weights=w if w.size else None))
+    if k == 'subnormal' and rng.random() < .5: p = np.zeros(n); w = np.empty(0)     # score near 0 with an unrepresentable mean
     c = reg(t, p, w if w.size else np.ones(n))
     case('regression ' + ('weighted' if w.size else 'unweighted'), (1, 0, 0, t, p, w), [('MAE', fp(c[0]), 1e-11, 0), ('MSE', fp(c[1]), 1e-10, 0)] + [('R2' + ('' if f else ' raw'), fp(r2(c, f)), 1e-9, 1e-9) for f in (1, 0)])
 for _ in range(N):                                                               # multi-output regression
@@ -147,7 +148,7 @@ for i in range(N):                                                              
     for tr, te in sp: want += [('fold size', len(tr), 0, 0), ('fold size', len(te), 0, 0)] + [('train index', v, 0, 0) for v in tr] + [('validation index', v, 0, 0) for v in te]
     case(['KFold', 'StratifiedKFold', 'GroupKFold', 'LeaveOneGroupOut'][kind], (6, kind, k, y, [], []), want)
 for _ in range(N // 3):                                                          # matrix ops and column stats
-    n = rng.choice([2, 3, 8, 33, 130]); m = rng.choice([1, 2, 3, 4, 5, 8, 9]); X = np.column_stack([values(n)[1] for _ in range(m)]); dd = rng.choice([0, 1]); idx = nr.integers(0, n, rng.randint(1, 2 * n))
+    n = rng.choice([2, 3, 8, 33, 130]); m = rng.choice([1, 2, 3, 4, 5, 8, 9, 40]); X = np.column_stack([values(n)[1] for _ in range(m)]); dd = rng.choice([0, 1]); idx = nr.integers(0, n, rng.randint(1, 2 * n))
     mu = []; va = []; sc = np.abs(X).max(0)
     for j in range(m): c = [F(v) for v in X[:, j]]; q = sum(c) / n; mu.append(fp(q)); va.append(fp(sum((v - q)**2 for v in c) / (n - dd)))
     want = [('column mean', v, 1e-12, 1e-14 * s) for _ in 'ab' for v, s in zip(mu, sc)] + [('column variance', v, 1e-9, 0) for v in va] + [('transpose', v, 0, 0) for v in X.T.ravel()] + [('take_rows', v, 0, 0) for v in X[idx].ravel()]
