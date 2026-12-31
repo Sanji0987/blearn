@@ -245,6 +245,64 @@ priv fn run_op(op: u32, p1: f64, p2: f64, a: [f64], b: [f64], c: [f64], mut r: V
             blearn.split.GroupKFold { n_splits: k, shuffle: true, seed: seed }.assign(y)?
         }
         for x in f.fold_of { r.push(x.to_f64()) }
+    } else if op == 11u32 {
+        // blearn.viz.histogram(a, p1)
+        if !p1.is_finite() || p1 < 0.0 {
+            fail .BadOption
+        }
+        let nb = if p1 > 1000000.0 { blearn.viz.MAX_HISTOGRAM_BINS + 1u64 } else { p1.to_u64() }
+        let h = blearn.viz.histogram(a, nb)?
+        r.push(h.counts.len().to_f64())
+        for c_cnt in h.counts { r.push(c_cnt.to_f64()) }
+        put(mut r, h.edges)
+    } else if op == 12u32 {
+        // blearn.viz.boxplot_summary(a)
+        let bp = blearn.viz.boxplot_summary(a)?
+        r.push(bp.min)
+        r.push(bp.q1)
+        r.push(bp.median)
+        r.push(bp.q3)
+        r.push(bp.max)
+        r.push(bp.iqr)
+        r.push(bp.lower_whisker)
+        r.push(bp.upper_whisker)
+        r.push(bp.outlier_indices.len().to_f64())
+        for oi in bp.outlier_indices { r.push(oi.to_f64()) }
+    } else if op == 13u32 {
+        // blearn.viz.cv_fold_summary(fold_of=a, n_splits=p1, flags=p2, labels=b, groups=c)
+        if !p1.is_finite() || p1 < 0.0 {
+            fail .BadOption
+        }
+        let n_splits = if p1 > 1000000.0 { a.len() + 1u64 } else { p1.to_u64() }
+        let fold_of = Vec.with_capacity<u32>(a.len())
+        for x in a {
+            if !x.is_finite() || x < 0.0 {
+                fail .BadOption
+            }
+            fold_of.push(x.to_u32())
+        }
+        let flags = p2.to_u64()
+        let has_labels = (flags & 1u64) != 0u64
+        let has_groups = (flags & 2u64) != 0u64
+        let lab_vec = if has_labels { ints(b) } else { Vec.new<i64>() }
+        let grp_vec = if has_groups { ints(c) } else { Vec.new<i64>() }
+        let lab_opt: Option<[i64]> = if has_labels { .Some(lab_vec) } else { .None }
+        let grp_opt: Option<[i64]> = if has_groups { .Some(grp_vec) } else { .None }
+        let s = blearn.viz.cv_fold_summary(fold_of, n_splits, lab_opt, grp_opt)?
+        r.push(s.n_splits.to_f64())
+        r.push(s.n_samples.to_f64())
+        for v in s.train_counts { r.push(v.to_f64()) }
+        for v in s.val_counts { r.push(v.to_f64()) }
+        r.push(s.classes.len().to_f64())
+        for v in s.classes { r.push(v.to_f64()) }
+        for v in s.class_totals { r.push(v.to_f64()) }
+        for v in s.fold_class_counts { r.push(v.to_f64()) }
+        r.push(s.n_groups.to_f64())
+        r.push(s.leaked_groups.len().to_f64())
+        for v in s.leaked_groups { r.push(v.to_f64()) }
+        for v in s.leaked_val_samples_per_fold { r.push(v.to_f64()) }
+        r.push(s.total_leaked_val_samples.to_f64())
+        for v in s.sample_is_leaked { r.push(v.to_f64()) }
     }
 }
 

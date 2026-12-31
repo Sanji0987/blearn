@@ -194,7 +194,8 @@ def near(a, b, tol=1e-11):
 # 1. NaN / infinity / wrong lengths / empty in every argument of every function — checking exact error variants & fields
 n = 6; t = r.normal(size=n); y = np.array([0., 1, 0, 1, 1, 0]); w = np.ones(n); m3 = r.normal(size=(n, 3)); pr = np.full((n, 3), 1 / 3); y3 = np.array([0., 1, 2, 0, 1, 2])
 base = {'stats': (0, 0, 0, t, [.5], []), 'regression': (1, 0, 0, t, t + .1, w), 'regression, no weights': (1, 0, 0, t, t + .1, []), 'multi-output': (2, 3, 0, m3, m3 + .1, w), 'ROC': (3, .5, 0, y, t, w), 'ROC, no weights': (3, .5, 0, y, t, []),
-        'multiclass': (4, 3, 0, y3, pr, w), 'correlation': (5, 0, 0, t, t + y, []), 'column stats': (7, 3, 0, m3, [0], [])}
+        'multiclass': (4, 3, 0, y3, pr, w), 'correlation': (5, 0, 0, t, t + y, []), 'column stats': (7, 3, 0, m3, [0], []),
+        'viz histogram': (11, 4, 0, t, [], []), 'viz boxplot': (12, 0, 0, t, [], [])}
 it = []
 for k, c in base.items():
     for s in (3, 4, 5):
@@ -211,7 +212,7 @@ it = []
 for k, c in base.items():
     for s in (3, 4, 5):
         x = np.array(c[s], float).ravel()
-        if not x.size or c[0] in (0, 7): continue
+        if not x.size or c[0] in (0, 7, 11, 12): continue
         for delta, tag in ((-1, 'one short'), (1, 'one long')):
             d = list(c)
             d[s] = x[:-1] if delta < 0 else np.append(x, 1.)
@@ -266,6 +267,29 @@ expect('degenerate data', [
     ('quantile next to 1', (0, 0, 0, [1, 2, 3], [1 - 2**-53], []), 'nocrash'),
     ('take_rows index 6', (7, 3, 0, m3, [6], []), err('IndexOutOfBounds', 6, 6)),
     ('take_rows index 2^63', (7, 3, 0, m3, [2.**63], []), err('IndexOutOfBounds', 2**63, 6)),
+    # blearn.viz histogram, boxplot, and cv_fold_summary edge cases
+    ('histogram exact edges + last bin inclusive', (11, 4, 0, [0., 1., 2., 3., 4.], [], []), [4, 1, 1, 1, 2, 0., 1., 2., 3., 4.]),
+    ('histogram constant even bins', (11, 4, 0, [5., 5., 5.], [], []), [4, 0, 0, 3, 0, 4.5, 4.75, 5.0, 5.25, 5.5]),
+    ('histogram constant odd bins', (11, 5, 0, [5., 5., 5.], [], []), [5, 0, 0, 3, 0, 0, 4.5, 4.7, 4.9, 5.1, 5.3, 5.5]),
+    ('histogram constant -0.0/0.0', (11, 3, 0, [-0., 0.], [], []), [3, 0, 2, 0, -0.5, -0.5 + 1.0 / 3.0, -0.5 + 2.0 / 3.0, 0.5]),
+    ('histogram single bin', (11, 1, 0, [-10., 0., 20.], [], []), [1, 3, -10., 20.]),
+    ('histogram subnormal step==0', (11, 2, 0, [-5e-324, 5e-324], [], []), [2, 1, 1, -5e-324, 0.0, 5e-324]),
+    ('histogram 1e300 finite range', (11, 4, 0, [-1e300, 1e300], [], []), [4, 1, 0, 0, 1, -1e300, -5e299, 0.0, 5e299, 1e300]),
+    ('histogram n_bins=0', (11, 0, 0, [1., 2.], [], []), err('BadOption')),
+    ('histogram n_bins=65537', (11, 65537, 0, [1., 2.], [], []), err('BadOption')),
+    ('histogram constant 1e20 unresolvable', (11, 4, 0, [1e20, 1e20], [], []), err('BadOption')),
+    ('histogram [-1e308, 1e308] delta overflow', (11, 4, 0, [-1e308, 1e308], [], []), err('BadOption')),
+    ('histogram subnormal too many bins', (11, 5, 0, [-5e-324, 5e-324], [], []), err('BadOption')),
+    ('boxplot constant', (12, 0, 0, [3., 3., 3., 3.], [], []), [3., 3., 3., 3., 3., 0., 3., 3., 0]),
+    ('boxplot single element', (12, 0, 0, [7.5], [], []), [7.5, 7.5, 7.5, 7.5, 7.5, 0., 7.5, 7.5, 0]),
+    ('boxplot clamped whisker', (12, 0, 0, [-100., 1., 1., 1.], [], []), [-100., -24.25, 1., 1., 1., 25.25, -24.25, 1., 1, 0]),
+    ('boxplot extreme 1e308 outlier', (12, 0, 0, [-1.7e308, 0.4e308, 1.0e308, 1.7e308, 1.7e308], [], []), [-1.7e308, 0.4e308, 1.0e308, 1.7e308, 1.7e308, 1.3e308, 0.4e308, 1.7e308, 1, 0]),
+    ('cv_summary empty', (13, 2, 0, [], [], []), err('Empty')),
+    ('cv_summary n_splits=1', (13, 1, 0, [0, 0], [], []), err('BadOption')),
+    ('cv_summary n_splits>n', (13, 3, 0, [0, 1], [], []), err('BadOption')),
+    ('cv_summary fold out of bounds', (13, 2, 0, [0, 2, 1], [], []), err('IndexOutOfBounds', 2, 2)),
+    ('cv_summary labels shape mismatch', (13, 2, 1, [0, 1, 0, 1], [1, 2], []), err('Shape', 4, 2)),
+    ('cv_summary groups shape mismatch', (13, 2, 2, [0, 1, 0, 1], [], [10, 20, 30]), err('Shape', 4, 3)),
 ])
 g = [1., 1, 2, 2, 3, 3]
 expect('splitters with bad options', [(f'{nm} k={k}', (o, kd, k, g, [7], []), err('BadOption')) for o in (6, 10) for kd, nm in ((0, 'KFold'), (1, 'Stratified'), (2, 'Group')) for k in ((0, 1, 7, 2.**33, 2.**63) if kd == 0 else (0, 1, 4, 7, 2.**33))]
@@ -283,6 +307,8 @@ for _ in range(400):
     rel('ROC: a zero-weight row has no effect', (3, .3, 0, y, np.where(k, s, junk), w), (3, .3, 0, y[k], s[k], w[k])); rel('ROC: swapping the classes gives 1 - AUC', (3, 1, 0, y, s, w), (3, 1, 0, 1 - y, s, w), lambda a, b: near(a[:1], 1 - b[:1]))
     rel('ROC: same AUC after an increasing transform of scores', (3, .3, 0, y, s, w), (3, .3, 0, y, np.exp(s * 5), w), lambda a, b: near(a[:2], b[:2])); rel('correlation: row order does not matter', (5, 0, 0, t, q, []), (5, 0, 0, t[o], q[o], []))
     rel('correlation: swapping x and y changes nothing', (5, 0, 0, t, q, []), (5, 0, 0, q, t, [])); rel('correlation: always within -1 and 1', (5, 0, 0, t, t * 3 + 1, []), (5, 0, 0, t, -t, []), lambda a, b: np.all(np.abs(a) <= 1) and np.all(np.abs(b) <= 1) and near(a, np.ones(2)) and near(b, -np.ones(2)))
+    rel('histogram: row order does not matter', (11, 10, 0, t, [], []), (11, 10, 0, t[o], [], []))
+    rel('boxplot: row order does not change summary or outlier count', (12, 0, 0, t, [], []), (12, 0, 0, t[o], [], []), lambda a, b: near(a[:9], b[:9]))
 res = many([c for p in P for c in p]); agg = {}
 for i, (nm, f) in enumerate(names):
     a, b = res[2 * i], res[2 * i + 1]; ok = not isinstance(a, str) and not isinstance(b, str) and not is_err(a) and not is_err(b) and (f(a, b) if f else near(a, b)); e = agg.setdefault(nm, [0, []]); e[0] += 1

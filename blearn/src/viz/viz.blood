@@ -1,0 +1,373 @@
+namespace blearn.viz
+
+// Pure-Blood, zero-unsafe, caps: [] visualization primitives for native and WebAssembly targets:
+// - `histogram`: exact `np.histogram(x, bins=n_bins)` bin edges and counts (last bin right-inclusive,
+//   constant-data `[v - 0.5, v + 0.5]` expansion, 1-ULP boundary correction)
+// - `boxplot_summary`: Tukey summary using `blearn.core.quantiles`, overflow-safe `1.5 * IQR`
+//   fences, furthest inlier whiskers clamped to `[min, q1]` / `[q3, max]`, and outlier indices
+// - `cv_fold_summary`: per-fold train/val counts, sorted class balance matrix, and exact group
+//   leakage detection for cross-validation visualizations
+
+/// Maximum number of histogram bins accepted by [[histogram]] to bound memory allocation.
+pub const MAX_HISTOGRAM_BINS: u64 = 65536u64
+
+/// Histogram bin counts and `n_bins + 1` monotonically increasing bin edges (`np.histogram`).
+pub struct Histogram {
+    pub counts: Vec<u64>
+    pub edges: Vec<f64>
+}
+
+/// Tukey five-number summary, IQR, whiskers, and outlier sample indices.
+pub struct BoxplotSummary {
+    pub min: f64
+    pub q1: f64
+    pub median: f64
+    pub q3: f64
+    pub max: f64
+    pub iqr: f64
+    pub lower_whisker: f64
+    pub upper_whisker: f64
+    pub outlier_indices: Vec<u64>
+}
+
+/// Per-fold sample counts, optional class-balance matrix, and optional group-leakage diagnostics.
+pub struct CvFoldSummary {
+    pub n_splits: u64
+    pub n_samples: u64
+    pub train_counts: Vec<u64>
+    pub val_counts: Vec<u64>
+    /// Sorted unique class labels (empty when `labels` is `.None`).
+    pub classes: Vec<i64>
+    /// Total count of each class across all samples (length `classes.len()`).
+    pub class_totals: Vec<u64>
+    /// Validation counts per `(fold, class)` in row-major order (`n_splits * classes.len()`).
+    pub fold_class_counts: Vec<u64>
+    /// Total distinct groups (`0` when `groups` is `.None`).
+    pub n_groups: u64
+    /// Sorted distinct group IDs appearing in more than one fold (empty if zero leakage or no groups).
+    pub leaked_groups: Vec<i64>
+    /// Per-fold count of validation samples whose group also appears in that fold's training set.
+    pub leaked_val_samples_per_fold: Vec<u64>
+    /// Total leaked validation samples summed across all folds.
+    pub total_leaked_val_samples: u64
+    /// Per-sample leak flag (`1u8` if sample's group appears in >1 fold, `0u8` otherwise; empty when `groups` is `.None`).
+    pub sample_is_leaked: Vec<u8>
+}
+
+/// Compute an equal-width histogram matching `np.histogram(xs, bins=n_bins)` on all normal ranges
+/// (and exact bin-edge interval membership `np.histogram(xs, bins=edges)` on subnormal ranges
+/// where NumPy's single-step edge adjustment can misplace values across quantized subnormal edges).
+///
+/// - Bins `0..(n_bins - 1)` are half-open `[edges[k], edges[k + 1])`; the final bin is closed
+///   `[edges[n_bins - 1], edges[n_bins]]`.
+/// - Constant data (`min == max`) expands to `[v - 0.5, v + 0.5]` exactly like NumPy.
+/// - Fails with `Error.Empty` on empty input, `Error.BadOption` if `n_bins == 0`,
+///   `n_bins > MAX_HISTOGRAM_BINS`, or finite strictly increasing bin edges cannot be formed,
+///   and `Error.NonFinite { index }` on the first non-finite value.
+pub fn histogram(xs: [f64], n_bins: u64) -> Histogram fails { blearn.core.Error } {
+    let n = xs.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    if n_bins == 0u64 || n_bins > MAX_HISTOGRAM_BINS {
+        fail .BadOption
+    }
+
+    let first_v = xs[0u64]
+    if !first_v.is_finite() {
+        fail .NonFinite { index: 0u64 }
+    }
+    let first_edge = first_v
+    let last_edge = first_v
+    for i in 1u64..n {
+        let v = xs[i]
+        if !v.is_finite() {
+            fail .NonFinite { index: i }
+        }
+        if v < first_edge {
+            first_edge = v
+        }
+        if v > last_edge {
+            last_edge = v
+        }
+    }
+
+    if first_edge == last_edge {
+        // Canonicalize -0.0 to +0.0 before +/-0.5 expansion (both yield [-0.5, 0.5]).
+        let base = if first_edge == 0.0 { 0.0 } else { first_edge }
+        first_edge = base - 0.5
+        last_edge = base + 0.5
+    }
+
+    let delta = last_edge - first_edge
+    if !delta.is_finite() || delta <= 0.0 {
+        fail .BadOption
+    }
+
+    // Build bin edges using NumPy's exact `np.linspace(first_edge, last_edge, n_bins + 1)` formula.
+    let nb_f = n_bins.to_f64()
+    let step = delta / nb_f
+    let edges = Vec.with_capacity<f64>(n_bins + 1u64)
+    if step == 0.0 {
+        // Subnormal fallback matching NumPy gh-5437: `(i / n_bins) * delta + first_edge`.
+        for i in 0u64..n_bins {
+            edges.push((i.to_f64() / nb_f) * delta + first_edge)
+        }
+    } else {
+        for i in 0u64..n_bins {
+            edges.push(i.to_f64() * step + first_edge)
+        }
+    }
+    edges.push(last_edge)
+
+    // Match NumPy's strict edge-separation check (`np.any(bin_edges[:-1] >= bin_edges[1:])`).
+    for i in 0u64..n_bins {
+        if !edges[i].is_finite() || !edges[i + 1u64].is_finite() || edges[i] >= edges[i + 1u64] {
+            fail .BadOption
+        }
+    }
+
+    let counts = Vec.filled<u64>(n_bins, 0u64)
+    let last_bin = n_bins - 1u64
+    for i in 0u64..n {
+        let v = xs[i]
+        let f_idx = ((v - first_edge) / delta) * nb_f
+        let idx = if f_idx >= nb_f {
+            last_bin
+        } else if f_idx <= 0.0 {
+            0u64
+        } else {
+            f_idx.to_u64()
+        }
+        if idx > last_bin {
+            idx = last_bin
+        }
+        // Exact 1-ULP boundary correction against the materialized bin edges.
+        while idx > 0u64 && v < edges[idx] {
+            idx -= 1u64
+        }
+        while idx < last_bin && v >= edges[idx + 1u64] {
+            idx += 1u64
+        }
+        counts[idx] += 1u64
+    }
+
+    Histogram { counts: move counts, edges: move edges }
+}
+
+/// Compute a Tukey boxplot summary using [[blearn.core.quantiles]] with whiskers at the furthest
+/// data points within `1.5 * IQR` (clamped so `min <= lower_whisker <= q1 <= median <= q3 <= upper_whisker <= max`).
+///
+/// Uses power-of-two scaled fence comparisons when `1.5 * IQR` would overflow `f64::MAX` so
+/// extreme-magnitude outliers near `1e308` are still detected accurately.
+pub fn boxplot_summary(xs: [f64]) -> BoxplotSummary fails { blearn.core.Error } {
+    let n = xs.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    let qs: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0]
+    let vals = blearn.core.quantiles(xs, qs)?
+    let min_v = vals[0u64]
+    let q1 = vals[1u64]
+    let median = vals[2u64]
+    let q3 = vals[3u64]
+    let max_v = vals[4u64]
+    let iqr = q3 - q1
+
+    let span = 1.5 * iqr
+    let use_scaled = !span.is_finite()
+    let lo_fence = if use_scaled { 0.0 } else { q1 - span }
+    let hi_fence = if use_scaled { 0.0 } else { q3 + span }
+    let scaled_lo = if use_scaled {
+        let q1_s = 0.25 * q1
+        let q3_s = 0.25 * q3
+        q1_s - 1.5 * (q3_s - q1_s)
+    } else {
+        0.0
+    }
+    let scaled_hi = if use_scaled {
+        let q1_s = 0.25 * q1
+        let q3_s = 0.25 * q3
+        q3_s + 1.5 * (q3_s - q1_s)
+    } else {
+        0.0
+    }
+
+    let outliers = Vec.new<u64>()
+    let has_inlier = false
+    let w_lo = q1
+    let w_hi = q3
+
+    for i in 0u64..n {
+        let v = xs[i]
+        let is_out = if use_scaled {
+            let vs = 0.25 * v
+            vs < scaled_lo || vs > scaled_hi
+        } else {
+            v < lo_fence || v > hi_fence
+        }
+        if is_out {
+            outliers.push(i)
+        } else if !has_inlier {
+            has_inlier = true
+            w_lo = v
+            w_hi = v
+        } else {
+            if v < w_lo {
+                w_lo = v
+            }
+            if v > w_hi {
+                w_hi = v
+            }
+        }
+    }
+
+    // Match matplotlib/Tukey convention: whiskers never invert inside `[q1, q3]`.
+    let lower_whisker = if !has_inlier || w_lo > q1 { q1 } else { w_lo }
+    let upper_whisker = if !has_inlier || w_hi < q3 { q3 } else { w_hi }
+
+    BoxplotSummary {
+        min: min_v,
+        q1,
+        median,
+        q3,
+        max: max_v,
+        iqr,
+        lower_whisker,
+        upper_whisker,
+        outlier_indices: move outliers,
+    }
+}
+
+/// Summarize a cross-validation fold assignment (`fold_of[i] in 0..n_splits`) with optional
+/// per-fold class-balance counts and exact group-leakage detection.
+pub fn cv_fold_summary(
+    fold_of: [u32],
+    n_splits: u64,
+    labels: Option<[i64]>,
+    groups: Option<[i64]>,
+) -> CvFoldSummary fails { blearn.core.Error } {
+    let n = fold_of.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    if n_splits < 2u64 || n_splits > n {
+        fail .BadOption
+    }
+    if labels is .Some(y) {
+        if y.len() != n {
+            fail .Shape { expected: n, actual: y.len() }
+        }
+    }
+    if groups is .Some(g) {
+        if g.len() != n {
+            fail .Shape { expected: n, actual: g.len() }
+        }
+    }
+
+    let val_counts = Vec.filled<u64>(n_splits, 0u64)
+    for i in 0u64..n {
+        let f = fold_of[i].to_u64()
+        if f >= n_splits {
+            fail .IndexOutOfBounds { index: f, len: n_splits }
+        }
+        val_counts[f] += 1u64
+    }
+    let train_counts = Vec.with_capacity<u64>(n_splits)
+    for f in 0u64..n_splits {
+        train_counts.push(n - val_counts[f])
+    }
+
+    let classes = Vec.new<i64>()
+    let class_totals = Vec.new<u64>()
+    let fold_class_counts = Vec.new<u64>()
+    if labels is .Some(y) {
+        let seen = Map.new<i64, u64>()
+        for i in 0u64..n {
+            let lbl = y[i]
+            if seen.get_cloned(lbl) is .None {
+                seen.insert(lbl, 1u64)
+                classes.push(lbl)
+            }
+        }
+        std.slice.sort(mut classes)
+        let n_classes = classes.len()
+        let cid_map = Map.new<i64, u64>()
+        for c in 0u64..n_classes {
+            cid_map.insert(classes[c], c)
+        }
+        class_totals = Vec.filled<u64>(n_classes, 0u64)
+        fold_class_counts = Vec.filled<u64>(n_splits * n_classes, 0u64)
+        for i in 0u64..n {
+            let c = cid_map.get_cloned(y[i]) ?? 0u64
+            let f = fold_of[i].to_u64()
+            class_totals[c] += 1u64
+            fold_class_counts[f * n_classes + c] += 1u64
+        }
+    }
+
+    let n_groups: u64 = 0u64
+    let leaked_groups = Vec.new<i64>()
+    let leaked_val_samples_per_fold = Vec.filled<u64>(n_splits, 0u64)
+    let total_leaked_val_samples: u64 = 0u64
+    let sample_is_leaked = Vec.new<u8>()
+    if groups is .Some(g) {
+        let gmap = Map.new<i64, u64>()
+        let group_ids = Vec.new<i64>()
+        let group_first_fold = Vec.new<u32>()
+        let group_leaked = Vec.new<u8>()
+        let sample_gid = Vec.with_capacity<u32>(n)
+
+        for i in 0u64..n {
+            let gid_val = g[i]
+            let f = fold_of[i]
+            let gid = if gmap.get_cloned(gid_val) is .Some(existing) {
+                if group_first_fold[existing] != f {
+                    group_leaked[existing] = 1u8
+                }
+                existing
+            } else {
+                let next = group_ids.len()
+                gmap.insert(gid_val, next)
+                group_ids.push(gid_val)
+                group_first_fold.push(f)
+                group_leaked.push(0u8)
+                next
+            }
+            sample_gid.push(gid.to_u32())
+        }
+
+        n_groups = group_ids.len()
+        for gid in 0u64..n_groups {
+            if group_leaked[gid] != 0u8 {
+                leaked_groups.push(group_ids[gid])
+            }
+        }
+        std.slice.sort(mut leaked_groups)
+
+        sample_is_leaked = Vec.with_capacity<u8>(n)
+        for i in 0u64..n {
+            let leaked = group_leaked[sample_gid[i].to_u64()]
+            sample_is_leaked.push(leaked)
+            if leaked != 0u8 {
+                leaked_val_samples_per_fold[fold_of[i].to_u64()] += 1u64
+                total_leaked_val_samples += 1u64
+            }
+        }
+    }
+
+    CvFoldSummary {
+        n_splits,
+        n_samples: n,
+        train_counts: move train_counts,
+        val_counts: move val_counts,
+        classes: move classes,
+        class_totals: move class_totals,
+        fold_class_counts: move fold_class_counts,
+        n_groups,
+        leaked_groups: move leaked_groups,
+        leaked_val_samples_per_fold: move leaked_val_samples_per_fold,
+        total_leaked_val_samples,
+        sample_is_leaked: move sample_is_leaked,
+    }
+}

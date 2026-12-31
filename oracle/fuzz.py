@@ -394,6 +394,117 @@ for _ in range(N // 3):                                                         
     txt = ','.join(f'c{j}' for j in range(m)) + nl + nl.join(','.join(map(cell, r)) for r in X) + rng.choice(['', nl])
     case('CSV', (8, 0, 0, list(txt.encode()), [], []), [('shape', m, 0, 0), ('shape', n, 0, 0), ('shape', m, 0, 0)] + [('value', v, 0, 0) for v in X.ravel()])
 
+# blearn.viz: histogram (exact np.histogram match), boxplot_summary (Tukey 1.5*IQR), cv_fold_summary
+for idx in range(N):
+    n = size()
+    if idx % 10 == 0:
+        # Constant data (including 0.0, -0.0, moderate finite constants)
+        v0 = rng.choice([-12.5, -0.0, 0.0, 1.0, 42.0, 1e6])
+        x = np.full(n, v0, dtype=np.float64)
+    elif idx % 10 == 1:
+        # Exact bin-boundary values
+        nb_tmp = rng.randint(1, 16)
+        x = np.linspace(rng.uniform(-50, 0), rng.uniform(1, 50), max(2, n))
+    else:
+        x = values(n)[1]
+        # Avoid ranges that NumPy itself rejects (delta overflow or unresolvable constant >= 1e17)
+        span = float(x.max() - x.min())
+        if not math.isfinite(span) or (span == 0.0 and abs(float(x[0])) >= 1e15):
+            x = nr.normal(size=n) * 10**rng.uniform(-100, 100)
+    n_bins = rng.choice([1, 2, 3, 4, 5, 7, 10, 16, 32, 64])
+    try:
+        cnt_int, ed = np.histogram(x, bins=n_bins)
+    except ValueError:
+        x = nr.normal(size=n) * 10.0
+        cnt_int, ed = np.histogram(x, bins=n_bins)
+    # Exact interval membership against NumPy's bin edges; equals cnt_int on every normal range,
+    # and avoids NumPy's 1-step subnormal bug where positive values land in negative bins.
+    cnt, _ = np.histogram(x, bins=ed)
+    if float(ed[-1] - ed[0]) / n_bins >= 1e-300:
+        assert np.array_equal(cnt, cnt_int), f'unexpected normal-range NumPy mismatch: {cnt} vs {cnt_int}'
+    want_h = [('n_bins', n_bins, 0, 0)] + [('count', float(c), 0, 0) for c in cnt] + [('edge', float(e), 0, 0) for e in ed]
+    case('viz histogram', (11, n_bins, 0, x, [], []), want_h)
+
+    # Boxplot summary: exact blearn linear quantiles (verified against np.quantile) + Tukey 1.5 * IQR whiskers
+    sx = np.sort(x)
+    def bl_q(q):
+        if len(sx) == 1:
+            return float(sx[0])
+        pos = q * (len(sx) - 1)
+        lo = int(math.floor(pos))
+        hi = int(math.ceil(pos))
+        if lo == hi:
+            return float(sx[lo])
+        frac = pos - lo
+        diff = float(sx[hi]) - float(sx[lo])
+        return float(sx[lo]) + frac * diff if math.isfinite(diff) else (1.0 - frac) * float(sx[lo]) + frac * float(sx[hi])
+    q0, q1, med, q3, q4 = (bl_q(q) for q in (0.0, 0.25, 0.5, 0.75, 1.0))
+    np_qs = np.quantile(x, [0.0, 0.25, 0.5, 0.75, 1.0])
+    s_bp = float(np.max(np.abs(x)))
+    for bv, nv in zip((q0, q1, med, q3, q4), np_qs):
+        assert same(bv, float(nv), 1e-11, max(1e-13 * s_bp, 5e-324))
+    iqr = float(q3 - q1)
+    span_iqr = 1.5 * iqr
+    if math.isfinite(span_iqr):
+        lo_f, hi_f = float(q1 - span_iqr), float(q3 + span_iqr)
+        out_mask = (x < lo_f) | (x > hi_f)
+    else:
+        q1_s, q3_s = 0.25 * float(q1), 0.25 * float(q3)
+        slo, shi = q1_s - 1.5 * (q3_s - q1_s), q3_s + 1.5 * (q3_s - q1_s)
+        out_mask = (0.25 * x < slo) | (0.25 * x > shi)
+    inliers = x[~out_mask]
+    w_lo = float(q1) if (inliers.size == 0 or float(inliers.min()) > float(q1)) else float(inliers.min())
+    w_hi = float(q3) if (inliers.size == 0 or float(inliers.max()) < float(q3)) else float(inliers.max())
+    out_idx = np.flatnonzero(out_mask)
+    want_bp = [
+        ('min', q0, 0, 0), ('q1', q1, 0, 0), ('median', med, 0, 0),
+        ('q3', q3, 0, 0), ('max', q4, 0, 0), ('iqr', iqr, 0, 0),
+        ('lower_whisker', w_lo, 0, 0), ('upper_whisker', w_hi, 0, 0),
+        ('outlier_count', float(len(out_idx)), 0, 0),
+    ] + [('outlier_index', float(i), 0, 0) for i in out_idx]
+    case('viz boxplot', (12, 0, 0, x, [], []), want_bp)
+
+for idx in range(N // 2):
+    n = rng.randint(8, 120)
+    k = rng.randint(2, min(8, n))
+    fold_of = nr.integers(0, k, size=n)
+    flags = idx % 4  # 0=neither, 1=labels, 2=groups, 3=both
+    has_l = bool(flags & 1)
+    has_g = bool(flags & 2)
+    labels = nr.choice(np.arange(-10, 10), size=n) if has_l else np.empty(0, dtype=np.int64)
+    groups = nr.choice(np.arange(-15, 15), size=n) if has_g else np.empty(0, dtype=np.int64)
+
+    val_cnts = [int((fold_of == f).sum()) for f in range(k)]
+    tr_cnts = [n - vc for vc in val_cnts]
+    want_cv = [('n_splits', k, 0, 0), ('n_samples', n, 0, 0)]
+    want_cv += [('train_count', tc, 0, 0) for tc in tr_cnts] + [('val_count', vc, 0, 0) for vc in val_cnts]
+    if has_l:
+        cls = sorted(set(int(v) for v in labels))
+        cls_tot = [int((labels == c).sum()) for c in cls]
+        fcc = [int(((fold_of == f) & (labels == c)).sum()) for f in range(k) for c in cls]
+        want_cv += [('n_classes', len(cls), 0, 0)] + [('class_id', c, 0, 0) for c in cls]
+        want_cv += [('class_total', ct_v, 0, 0) for ct_v in cls_tot] + [('fold_class_count', fc, 0, 0) for fc in fcc]
+    else:
+        want_cv += [('n_classes', 0, 0, 0)]
+    if has_g:
+        g_folds = {}
+        for f, g_v in zip(fold_of, groups):
+            g_folds.setdefault(int(g_v), set()).add(int(f))
+        leaked_set = {gv for gv, fs in g_folds.items() if len(fs) > 1}
+        leaked_sorted = sorted(leaked_set)
+        is_leaked = [1 if int(g_v) in leaked_set else 0 for g_v in groups]
+        leaked_per_fold = [sum(is_leaked[i] for i in range(n) if fold_of[i] == f) for f in range(k)]
+        want_cv += [('n_groups', len(g_folds), 0, 0), ('n_leaked_groups', len(leaked_sorted), 0, 0)]
+        want_cv += [('leaked_group', gv, 0, 0) for gv in leaked_sorted]
+        want_cv += [('leaked_per_fold', lf, 0, 0) for lf in leaked_per_fold]
+        want_cv += [('total_leaked', sum(is_leaked), 0, 0)]
+        want_cv += [('sample_is_leaked', fl, 0, 0) for fl in is_leaked]
+    else:
+        want_cv += [('n_groups', 0, 0, 0), ('n_leaked_groups', 0, 0, 0)]
+        want_cv += [('leaked_per_fold', 0, 0, 0) for _ in range(k)]
+        want_cv += [('total_leaked', 0, 0, 0)]
+    case('viz cv_summary', (13, k, flags, fold_of, labels, groups), want_cv)
+
 worker.close()
 missing_combos = [c for c, cnt in combo_counts.items() if cnt == 0]
 for c in missing_combos:

@@ -1,0 +1,245 @@
+namespace blearn.viz
+
+priv fn assert_close(a: f64, b: f64, tol: f64) {
+    assert (a - b).abs() <= tol
+}
+
+test "histogram matches np.histogram on uniform, boundary, constant, negative, subnormal, and 1e300 inputs" {
+    // Exact boundary points: [0, 1, 2, 3, 4] with 4 bins -> last bin includes right edge 4.0
+    let h1 = histogram([0.0, 1.0, 2.0, 3.0, 4.0], 4u64)?
+    assert h1.counts.len() == 4u64 && h1.edges.len() == 5u64
+    assert h1.counts[0u64] == 1u64 && h1.counts[1u64] == 1u64 && h1.counts[2u64] == 1u64 && h1.counts[3u64] == 2u64
+    assert h1.edges[0u64] == 0.0 && h1.edges[1u64] == 1.0 && h1.edges[2u64] == 2.0 && h1.edges[3u64] == 3.0 && h1.edges[4u64] == 4.0
+
+    // Constant data: np.histogram([5.0, 5.0, 5.0], bins=4) -> counts [0, 0, 3, 0], edges [4.5..5.5]
+    let hc4 = histogram([5.0, 5.0, 5.0], 4u64)?
+    assert hc4.counts[0u64] == 0u64 && hc4.counts[1u64] == 0u64 && hc4.counts[2u64] == 3u64 && hc4.counts[3u64] == 0u64
+    assert hc4.edges[0u64] == 4.5 && hc4.edges[2u64] == 5.0 && hc4.edges[4u64] == 5.5
+
+    // Constant data with odd bins: np.histogram([5.0, 5.0, 5.0], bins=5) -> counts [0, 0, 3, 0, 0]
+    let hc5 = histogram([5.0, 5.0, 5.0], 5u64)?
+    assert hc5.counts[0u64] == 0u64 && hc5.counts[1u64] == 0u64 && hc5.counts[2u64] == 3u64 && hc5.counts[3u64] == 0u64 && hc5.counts[4u64] == 0u64
+    assert hc5.edges[0u64] == 4.5 && hc5.edges[5u64] == 5.5
+
+    // Constant -0.0 / +0.0 mix -> [-0.5, 0.5]
+    let hz = histogram([-0.0, 0.0], 3u64)?
+    assert hz.counts[0u64] == 0u64 && hz.counts[1u64] == 2u64 && hz.counts[2u64] == 0u64
+    assert hz.edges[0u64] == -0.5 && hz.edges[3u64] == 0.5
+
+    // Single bin puts all elements into bin 0
+    let h_one = histogram([-10.0, 0.0, 5.0, 20.0], 1u64)?
+    assert h_one.counts.len() == 1u64 && h_one.counts[0u64] == 4u64
+    assert h_one.edges[0u64] == -10.0 && h_one.edges[1u64] == 20.0
+
+    // Subnormal range where step == 0.0 triggers NumPy gh-5437 edge formula
+    let h_sub = histogram([-5e-324, 5e-324], 2u64)?
+    assert h_sub.counts[0u64] == 1u64 && h_sub.counts[1u64] == 1u64
+    assert h_sub.edges[0u64] == -5e-324 && h_sub.edges[1u64] == 0.0 && h_sub.edges[2u64] == 5e-324
+
+    // Subnormal range where edges are non-uniform due to 1-ULP subnormal quantization:
+    // every sample must land in its exact [edges[k], edges[k+1]) interval (matching np.histogram(x, bins=edges)).
+    let sub16: [f64; 15] = [
+        4e-323, 1.5e-323, -6.4e-323, 4.4e-323, 2e-323, -2.5e-323, 3e-323, 2e-323,
+        1.5e-323, 0.0, 2.5e-323, -3.5e-323, -1e-323, -2.5e-323, 3e-323,
+    ]
+    let h_sub16 = histogram(sub16, 16u64)?
+    assert h_sub16.counts[0u64] == 1u64 && h_sub16.counts[6u64] == 1u64
+    assert h_sub16.counts[8u64] == 2u64 && h_sub16.counts[11u64] == 1u64
+    assert h_sub16.counts[13u64] == 1u64 && h_sub16.counts[15u64] == 9u64
+    assert h_sub16.counts[12u64] == 0u64 && h_sub16.counts[14u64] == 0u64
+
+    // Large 1e300 finite range
+    let h_big = histogram([-1e300, 1e300], 4u64)?
+    assert h_big.counts[0u64] == 1u64 && h_big.counts[1u64] == 0u64 && h_big.counts[2u64] == 0u64 && h_big.counts[3u64] == 1u64
+    assert h_big.edges[0u64] == -1e300 && h_big.edges[2u64] == 0.0 && h_big.edges[4u64] == 1e300
+}
+
+test "histogram rejects empty, bad bin counts, non-finite, and unresolvable ranges with exact errors" {
+    let empty: [f64; 0] = []
+    assert (try histogram(empty, 5u64)) is .Err(.Empty)
+    assert (try histogram([1.0, 2.0], 0u64)) is .Err(.BadOption)
+    assert (try histogram([1.0, 2.0], MAX_HISTOGRAM_BINS + 1u64)) is .Err(.BadOption)
+    assert (try histogram([1.0, std.f64.NAN, 2.0], 4u64)) is .Err(.NonFinite { index: 1u64 })
+    assert (try histogram([1.0, 2.0, std.f64.INFINITY], 4u64)) is .Err(.NonFinite { index: 2u64 })
+    assert (try histogram([-std.f64.INFINITY, 2.0], 4u64)) is .Err(.NonFinite { index: 0u64 })
+    // Constant 1e20 cannot resolve +/-0.5 in f64 (matches NumPy ValueError)
+    assert (try histogram([1e20, 1e20], 4u64)) is .Err(.BadOption)
+    // [-1e308, 1e308] overflows delta (matches NumPy ValueError)
+    assert (try histogram([-1e308, 1e308], 4u64)) is .Err(.BadOption)
+    // Too many bins for subnormal range
+    assert (try histogram([-5e-324, 5e-324], 5u64)) is .Err(.BadOption)
+}
+
+test "boxplot_summary matches Tukey quantiles, whiskers, outliers, clamped edge case, and 1e308 fences" {
+    // Standard data with both low and high outliers
+    let xs: [f64; 9] = [-50.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 100.0]
+    let bp = boxplot_summary(xs)?
+    assert bp.min == -50.0 && bp.max == 100.0
+    assert bp.q1 == 2.0 && bp.median == 4.0 && bp.q3 == 6.0 && bp.iqr == 4.0
+    // Fences: [-4.0, 12.0] -> whiskers at 1.0 and 7.0, outliers at indices 0 and 8
+    assert bp.lower_whisker == 1.0 && bp.upper_whisker == 7.0
+    assert bp.outlier_indices.len() == 2u64
+    assert bp.outlier_indices[0u64] == 0u64 && bp.outlier_indices[1u64] == 8u64
+
+    // Single element and constant data: zero IQR, no outliers, whiskers equal the constant
+    let bp1 = boxplot_summary([7.5])?
+    assert bp1.min == 7.5 && bp1.q1 == 7.5 && bp1.median == 7.5 && bp1.q3 == 7.5 && bp1.max == 7.5
+    assert bp1.iqr == 0.0 && bp1.lower_whisker == 7.5 && bp1.upper_whisker == 7.5
+    assert bp1.outlier_indices.len() == 0u64
+
+    let bpc = boxplot_summary([3.0, 3.0, 3.0, 3.0])?
+    assert bpc.iqr == 0.0 && bpc.lower_whisker == 3.0 && bpc.upper_whisker == 3.0
+    assert bpc.outlier_indices.len() == 0u64
+
+    // Clamped non-inverting whisker when every point below q1 is an outlier
+    let bp_clamp = boxplot_summary([-100.0, 1.0, 1.0, 1.0])?
+    assert_close(bp_clamp.q1, -24.25, 1e-12)
+    assert bp_clamp.q3 == 1.0
+    assert bp_clamp.lower_whisker == bp_clamp.q1
+    assert bp_clamp.upper_whisker == 1.0
+    assert bp_clamp.outlier_indices.len() == 1u64 && bp_clamp.outlier_indices[0u64] == 0u64
+
+    // Extreme 1e308 scale where `1.5 * iqr` overflows f64::MAX but true fence `-1.55e308` is finite
+    let bp_big = boxplot_summary([-1.7e308, 0.4e308, 1.0e308, 1.7e308, 1.7e308])?
+    assert bp_big.q1 == 0.4e308 && bp_big.q3 == 1.7e308
+    assert bp_big.lower_whisker == 0.4e308 && bp_big.upper_whisker == 1.7e308
+    assert bp_big.outlier_indices.len() == 1u64 && bp_big.outlier_indices[0u64] == 0u64
+
+    // Errors
+    let empty: [f64; 0] = []
+    assert (try boxplot_summary(empty)) is .Err(.Empty)
+    assert (try boxplot_summary([1.0, 2.0, std.f64.NAN])) is .Err(.NonFinite { index: 2u64 })
+}
+
+test "cv_fold_summary computes fold sizes, class balance, and exact group leakage for KFold vs GroupKFold" {
+    // 8 samples in 4 groups (2 samples per group) and imbalanced binary classes [-1, 5]
+    let labels: [i64; 8] = [-1i64, -1i64, -1i64, 5i64, -1i64, 5i64, 5i64, 5i64]
+    let groups: [i64; 8] = [10i64, 20i64, 10i64, 20i64, 30i64, 40i64, 30i64, 40i64]
+
+    // KFold(2) splits contiguous halves -> groups 10, 20 stay in fold 0 and 30, 40 in fold 1 (0 leaks),
+    // while KFold(4) puts [10,20], [10,20], [30,40], [30,40] -> ALL 4 groups leak across folds!
+    let kf4 = blearn.split.KFold { n_splits: 4u64 }.assign(8u64)?
+    let sum_kf4 = cv_fold_summary(kf4.fold_of, 4u64, .Some(labels), .Some(groups))?
+    assert sum_kf4.n_splits == 4u64 && sum_kf4.n_samples == 8u64
+    for f in 0u64..4u64 {
+        assert sum_kf4.val_counts[f] == 2u64 && sum_kf4.train_counts[f] == 6u64
+        assert sum_kf4.leaked_val_samples_per_fold[f] == 2u64
+    }
+    assert sum_kf4.classes.len() == 2u64 && sum_kf4.classes[0u64] == -1i64 && sum_kf4.classes[1u64] == 5i64
+    assert sum_kf4.class_totals[0u64] == 4u64 && sum_kf4.class_totals[1u64] == 4u64
+    assert sum_kf4.n_groups == 4u64
+    assert sum_kf4.leaked_groups.len() == 4u64
+    assert sum_kf4.leaked_groups[0u64] == 10i64 && sum_kf4.leaked_groups[3u64] == 40i64
+    assert sum_kf4.total_leaked_val_samples == 8u64
+    assert sum_kf4.sample_is_leaked.len() == 8u64
+    for i in 0u64..8u64 { assert sum_kf4.sample_is_leaked[i] == 1u8 }
+
+    // GroupKFold(4) guarantees zero group leakage
+    let gkf4 = blearn.split.GroupKFold { n_splits: 4u64 }.assign(groups)?
+    let sum_gkf4 = cv_fold_summary(gkf4.fold_of, 4u64, .Some(labels), .Some(groups))?
+    assert sum_gkf4.n_groups == 4u64
+    assert sum_gkf4.leaked_groups.len() == 0u64
+    assert sum_gkf4.total_leaked_val_samples == 0u64
+    for f in 0u64..4u64 { assert sum_gkf4.leaked_val_samples_per_fold[f] == 0u64 }
+    for i in 0u64..8u64 { assert sum_gkf4.sample_is_leaked[i] == 0u8 }
+
+    // Partial leakage: only group 10 crosses folds
+    let partial_folds: [u32; 4] = [0u32, 1u32, 0u32, 1u32]
+    let partial_groups: [i64; 4] = [10i64, 10i64, 20i64, 30i64]
+    let sum_part = cv_fold_summary(partial_folds, 2u64, .None, .Some(partial_groups))?
+    assert sum_part.classes.len() == 0u64 && sum_part.fold_class_counts.len() == 0u64
+    assert sum_part.n_groups == 3u64
+    assert sum_part.leaked_groups.len() == 1u64 && sum_part.leaked_groups[0u64] == 10i64
+    assert sum_part.total_leaked_val_samples == 2u64
+    assert sum_part.sample_is_leaked[0u64] == 1u8 && sum_part.sample_is_leaked[1u64] == 1u8
+    assert sum_part.sample_is_leaked[2u64] == 0u8 && sum_part.sample_is_leaked[3u64] == 0u8
+
+    // Error paths
+    let empty_f: [u32; 0] = []
+    assert (try cv_fold_summary(empty_f, 2u64, .None, .None)) is .Err(.Empty)
+    assert (try cv_fold_summary(partial_folds, 1u64, .None, .None)) is .Err(.BadOption)
+    assert (try cv_fold_summary(partial_folds, 5u64, .None, .None)) is .Err(.BadOption)
+    assert (try cv_fold_summary([0u32, 2u32, 1u32], 2u64, .None, .None)) is .Err(.IndexOutOfBounds { index: 2u64, len: 2u64 })
+    assert (try cv_fold_summary(partial_folds, 2u64, .Some([0i64, 1i64]), .None)) is .Err(.Shape { expected: 4u64, actual: 2u64 })
+    assert (try cv_fold_summary(partial_folds, 2u64, .None, .Some([0i64, 1i64]))) is .Err(.Shape { expected: 4u64, actual: 2u64 })
+}
+
+@tag("prop")
+test "histogram, boxplot_summary, and cv_fold_summary invariants hold across random inputs" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(4u64, 60u64)
+    let n_bins = t.uint_span(1u64, 16u64)
+    let xs = Vec.with_capacity<f64>(n)
+    for _ in 0u64..n {
+        xs.push(t.int_span(-200i64, 200i64).to_f64() * 0.25)
+    }
+
+    // Histogram invariants: counts sum to n, edges strictly ascending, permutation invariant.
+    let h = histogram(xs, n_bins)?
+    assert h.counts.len() == n_bins && h.edges.len() == n_bins + 1u64
+    let sum_c: u64 = 0u64
+    for k in 0u64..n_bins {
+        assert h.edges[k] < h.edges[k + 1u64]
+        sum_c += h.counts[k]
+    }
+    assert sum_c == n
+
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+    let rng = std.rand.seeded(seed)
+    rng.shuffle(mut order)
+    let xs_perm = blearn.core.take_slice(xs, order)?
+    let h2 = histogram(xs_perm, n_bins)?
+    for k in 0u64..n_bins { assert h.counts[k] == h2.counts[k] }
+    for k in 0u64..(n_bins + 1u64) { assert h.edges[k].to_bits() == h2.edges[k].to_bits() }
+
+    // Boxplot invariants: ordered summary, non-inverting whiskers, exact outlier partition.
+    let bp = boxplot_summary(xs)?
+    assert bp.min <= bp.lower_whisker
+    assert bp.lower_whisker <= bp.q1
+    assert bp.q1 <= bp.median
+    assert bp.median <= bp.q3
+    assert bp.q3 <= bp.upper_whisker
+    assert bp.upper_whisker <= bp.max
+    let lo_f = bp.q1 - 1.5 * bp.iqr
+    let hi_f = bp.q3 + 1.5 * bp.iqr
+    let out_count: u64 = 0u64
+    for i in 0u64..n {
+        if xs[i] < lo_f || xs[i] > hi_f {
+            assert bp.outlier_indices[out_count] == i
+            out_count += 1u64
+        } else {
+            assert xs[i] >= bp.lower_whisker && xs[i] <= bp.upper_whisker
+        }
+    }
+    assert out_count == bp.outlier_indices.len()
+
+    // CV summary invariants: counts add up and GroupKFold has zero group leakage.
+    let max_groups = if n < 8u64 { n } else { 8u64 }
+    let n_groups = t.uint_span(2u64, max_groups)
+    let k = t.uint_span(2u64, n_groups)
+    let labels = Vec.with_capacity<i64>(n)
+    let groups = Vec.with_capacity<i64>(n)
+    for i in 0u64..n {
+        labels.push(t.int_span(0i64, 2i64))
+        groups.push(if i < n_groups { i.to_i64() } else { t.int_span(0i64, (n_groups - 1u64).to_i64()) })
+    }
+    let gkf = blearn.split.GroupKFold { n_splits: k }.assign(groups)?
+    let gs = cv_fold_summary(gkf.fold_of, k, .Some(labels), .Some(groups))?
+    assert gs.leaked_groups.len() == 0u64
+    assert gs.total_leaked_val_samples == 0u64
+    let v_sum: u64 = 0u64
+    for f in 0u64..k {
+        assert gs.train_counts[f] + gs.val_counts[f] == n
+        v_sum += gs.val_counts[f]
+    }
+    assert v_sum == n
+    let nc = gs.classes.len()
+    let c_sum: u64 = 0u64
+    for c in 0u64..nc {
+        let fc_sum: u64 = 0u64
+        for f in 0u64..k { fc_sum += gs.fold_class_counts[f * nc + c] }
+        assert fc_sum == gs.class_totals[c]
+        c_sum += gs.class_totals[c]
+    }
+    assert c_sum == n
+}
