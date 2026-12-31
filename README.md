@@ -65,7 +65,6 @@ Results are compared with scikit-learn, NumPy and SciPy on 1,080 random cases. O
 
 ## Known problems
 
-- The script that compares results with scikit-learn doesn't notice if some results are missing.
 - R², Pearson and column statistics are much slower in WebAssembly than native.
 
 ## WebAssembly
