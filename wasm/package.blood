@@ -1,0 +1,14 @@
+/// Freestanding WebAssembly (`wasm32-unknown-unknown`) C-ABI bridge for `blearn`.
+///
+/// Zero host imports (`caps: []`), zero `unsafe`, explicit context-handle result/error buffers,
+/// and `std.hot` generation-tagged resident dataset handles.
+Package {
+    name: "blearn_wasm"
+    version: "0.1.0"
+    src: "src"
+    entry: "blearn.wasm.root"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "blearn" }, Dep { name: "csv", source: .Blood }]
+    ffi: Ffi { symbols: ["bw_*"] }
+}

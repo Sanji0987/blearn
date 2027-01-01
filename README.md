@@ -69,7 +69,21 @@ Results are compared with scikit-learn, NumPy and SciPy on 1,080 random cases. O
 
 ## WebAssembly
 
-The library builds for `wasm32-unknown-unknown` with no host imports. There's no JavaScript package or browser demo yet. Details are in the [WebAssembly notes](docs/WASM_FEASIBILITY.md).
+The `wasm/` package compiles to `wasm32-unknown-unknown` with zero host imports:
+
+```sh
+blood build blearn.wasm.root --emit cdylib --target wasm32-unknown-unknown --opt 3 -o blearn.wasm
+```
+
+`web/lib/blearn-client.mjs` runs the WASM module inside a Web Worker with generation-tagged dataset handles, structured errors, cancellation, and automatic restart on traps. Interactive browser demos come next.
+
+Pages that load WebAssembly and module Web Workers must be served over HTTP rather than `file://`:
+
+```sh
+python3 -m http.server 8000
+```
+
+The browser Web Worker client has been tested in Chromium. Firefox and Safari are untested. Details are in the [WebAssembly notes](docs/WASM_FEASIBILITY.md).
 
 ## Tests
 

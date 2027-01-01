@@ -1,0 +1,249 @@
+namespace blearn.wasm
+
+// Native and VM tests for `blearn.wasm` context lifecycle, handle safety, atomic mutations,
+// whole-number column validation, input limits, and exact binary encoding.
+
+priv fn read_u32_le(xs: [u8], at: u64) -> u32 {
+    xs[at].to_u32()
+        | (xs[at + 1u64].to_u32() << 8u32)
+        | (xs[at + 2u64].to_u32() << 16u32)
+        | (xs[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(xs: [u8], at: u64) -> u64 {
+    xs[at].to_u64()
+        | (xs[at + 1u64].to_u64() << 8u64)
+        | (xs[at + 2u64].to_u64() << 16u64)
+        | (xs[at + 3u64].to_u64() << 24u64)
+        | (xs[at + 4u64].to_u64() << 32u64)
+        | (xs[at + 5u64].to_u64() << 40u64)
+        | (xs[at + 6u64].to_u64() << 48u64)
+        | (xs[at + 7u64].to_u64() << 56u64)
+}
+
+priv fn read_f64_le(xs: [u8], at: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(xs, at))
+}
+
+priv fn copy_res(ctx: u64) -> Vec<u8> {
+    let n = impl_result_len(ctx).to_u64()
+    let buf = Vec.filled<u8>(n, 0u8)
+    let copied = impl_result_copy(ctx, mut buf)
+    assert copied.to_u64() == n
+    buf
+}
+
+priv fn copy_err(ctx: u64) -> (u32, u32, u64, u64, u64) {
+    let n = impl_error_len(ctx).to_u64()
+    assert n == 32u64
+    let buf = Vec.filled<u8>(n, 0u8)
+    let copied = impl_error_copy(ctx, mut buf)
+    assert copied == 32u32
+    (
+        read_u32_le(buf, 0u64),
+        read_u32_le(buf, 4u64),
+        read_u64_le(buf, 8u64),
+        read_u64_le(buf, 16u64),
+        read_u64_le(buf, 24u64),
+    )
+}
+
+test "context handle lifecycle, buffer copy bounds, wrong-type handles, and use-after-free" {
+    assert bw_abi_version() == 1u32
+    let ctx = bw_ctx_new()
+    assert ctx != 0u64
+
+    // Stats on fresh context (also exercise exported bw_result_len / bw_result_copy directly)
+    assert bw_ctx_stats(ctx) == STATUS_OK
+    assert bw_result_len(ctx) == 16u32
+    let direct_buf = Vec.filled<u8>(16u64, 0u8)
+    assert bw_result_copy(ctx, mut direct_buf) == 16u32
+    assert read_u64_le(direct_buf, 0u64) == 0u64
+
+    // Under-sized dst buffer fails cleanly with COPY_FAILED
+    let tiny = Vec.filled<u8>(4u64, 0u8)
+    assert bw_result_copy(ctx, mut tiny) == COPY_FAILED
+    assert bw_error_len(ctx) == 0u32
+
+    // Load a 2x2 dataset and check live count
+    let mat: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    let hdrs: [u8] = "x\0y"
+    assert bw_dataset_from_matrix(ctx, mat, 2u32, 2u32, hdrs) == STATUS_OK
+    let meta = copy_res(ctx)
+    let ds = read_u64_le(meta, 0u64)
+    assert ds != 0u64
+    assert read_u32_le(meta, 8u64) == 2u32
+    assert read_u32_le(meta, 12u64) == 2u32
+    assert read_u32_le(meta, 16u64) == 2u32
+
+    // Wrong-type handle: passing ctx as dataset handle or dataset as ctx handle fails cleanly
+    assert bw_dataset_get_col(ctx, ctx, 0u32) == ERR_INVALID_HANDLE
+    assert bw_error_len(ctx) == 32u32
+    let direct_err = Vec.filled<u8>(32u64, 0u8)
+    assert bw_error_copy(ctx, mut direct_err) == 32u32
+    assert read_u32_le(direct_err, 0u64) == ERR_INVALID_HANDLE
+    assert read_u32_le(direct_err, 4u64) == 1u32
+    assert read_u64_le(direct_err, 8u64) == ctx
+    assert bw_error_copy(ctx, mut tiny) == COPY_FAILED
+    assert bw_ctx_stats(ds) == ERR_INVALID_HANDLE
+
+    // Free dataset, then prove use-after-free and double-free fail with ERR_INVALID_HANDLE
+    assert bw_dataset_free(ctx, ds) == STATUS_OK
+    assert bw_dataset_get_col(ctx, ds, 0u32) == ERR_INVALID_HANDLE
+    let (ec2, fc2, f0_2, _, _) = copy_err(ctx)
+    assert ec2 == ERR_INVALID_HANDLE && fc2 == 1u32 && f0_2 == ds
+    assert bw_dataset_free(ctx, ds) == ERR_INVALID_HANDLE
+
+    // Free context, then stale context fails cleanly
+    assert bw_ctx_free(ctx) == STATUS_OK
+    assert bw_ctx_free(ctx) == ERR_INVALID_HANDLE
+    assert bw_ctx_stats(ctx) == ERR_INVALID_HANDLE
+    assert bw_result_len(ctx) == 0u32
+    assert bw_error_len(ctx) == 0u32
+}
+
+test "set_cell, add_row, and remove_row leave dataset unchanged on every failure path" {
+    let ctx = bw_ctx_new()
+    let init: [f64; 4] = [10.0, 20.0, 30.0, 40.0]
+    assert bw_dataset_from_matrix(ctx, init, 2u32, 2u32, []) == STATUS_OK
+    let ds = read_u64_le(copy_res(ctx), 0u64)
+
+    // Bad set_cell: bad row, bad col, NaN, Inf -> dataset unchanged
+    assert bw_dataset_set_cell(ctx, ds, 2u32, 0u32, 99.0) == ERR_INDEX_OUT_OF_BOUNDS
+    let (c1, n1, i1, l1, _) = copy_err(ctx)
+    assert c1 == ERR_INDEX_OUT_OF_BOUNDS && n1 == 2u32 && i1 == 2u64 && l1 == 2u64
+
+    assert bw_dataset_set_cell(ctx, ds, 0u32, 2u32, 99.0) == ERR_INDEX_OUT_OF_BOUNDS
+    assert bw_dataset_set_cell(ctx, ds, 1u32, 1u32, std.f64.NAN) == ERR_NON_FINITE
+    let (c2, n2, idx2, _, _) = copy_err(ctx)
+    assert c2 == ERR_NON_FINITE && n2 == 1u32 && idx2 == 3u64
+
+    assert bw_dataset_set_cell(ctx, ds, 0u32, 0u32, std.f64.INFINITY) == ERR_NON_FINITE
+
+    // Bad add_row: wrong length, NaN in second column -> dataset unchanged
+    assert bw_dataset_add_row(ctx, ds, [50.0]) == ERR_SHAPE
+    let (c3, n3, e3, a3, _) = copy_err(ctx)
+    assert c3 == ERR_SHAPE && n3 == 2u32 && e3 == 2u64 && a3 == 1u64
+
+    assert bw_dataset_add_row(ctx, ds, [50.0, std.f64.NAN]) == ERR_NON_FINITE
+    let (c4, n4, idx4, _, _) = copy_err(ctx)
+    assert c4 == ERR_NON_FINITE && n4 == 1u32 && idx4 == 1u64
+
+    // Bad remove_row: out of bounds -> dataset unchanged
+    assert bw_dataset_remove_row(ctx, ds, 2u32) == ERR_INDEX_OUT_OF_BOUNDS
+
+    // Confirm dataset contents are still exactly [10, 30] and [20, 40]
+    assert bw_dataset_get_col(ctx, ds, 0u32) == STATUS_OK
+    let col0 = copy_res(ctx)
+    assert read_u32_le(col0, 0u64) == 2u32
+    assert read_f64_le(col0, 8u64) == 10.0 && read_f64_le(col0, 16u64) == 30.0
+    assert bw_dataset_get_col(ctx, ds, 1u32) == STATUS_OK
+    let col1 = copy_res(ctx)
+    assert read_f64_le(col1, 8u64) == 20.0 && read_f64_le(col1, 16u64) == 40.0
+
+    // Valid mutations: set_cell, add_row, remove_row, then reject removing the sole remaining row
+    assert bw_dataset_set_cell(ctx, ds, 0u32, 1u32, 25.0) == STATUS_OK
+    assert bw_dataset_add_row(ctx, ds, [50.0, 60.0]) == STATUS_OK
+    let d_add = copy_res(ctx)
+    assert read_u32_le(d_add, 0u64) == 3u32 && read_u32_le(d_add, 4u64) == 2u32
+
+    // Remove middle row (row 1 = [30, 40]) -> remaining rows [10, 25] and [50, 60]
+    assert bw_dataset_remove_row(ctx, ds, 1u32) == STATUS_OK
+    assert bw_dataset_get_col(ctx, ds, 0u32) == STATUS_OK
+    let c0_after = copy_res(ctx)
+    assert read_u32_le(c0_after, 0u64) == 2u32
+    assert read_f64_le(c0_after, 8u64) == 10.0 && read_f64_le(c0_after, 16u64) == 50.0
+
+    // Remove row 0 -> 1 row left ([50, 60]); removing row 0 again fails Empty without corrupting row 0
+    assert bw_dataset_remove_row(ctx, ds, 0u32) == STATUS_OK
+    assert bw_dataset_remove_row(ctx, ds, 0u32) == ERR_EMPTY
+    assert bw_dataset_get_col(ctx, ds, 0u32) == STATUS_OK
+    let c0_last = copy_res(ctx)
+    assert read_u32_le(c0_last, 0u64) == 1u32 && read_f64_le(c0_last, 8u64) == 50.0
+
+    assert bw_dataset_free(ctx, ds) == STATUS_OK
+    assert bw_ctx_free(ctx) == STATUS_OK
+}
+
+test "CSV parsing errors, whole-number +/-2^53 column validation, and CV/viz calls" {
+    let ctx = bw_ctx_new()
+
+    // Exact CSV syntax, ragged, and cell errors
+    let bad_syn: [u8] = "a\n\"1\"x\n"
+    assert bw_dataset_from_csv(ctx, bad_syn, 15u32, 44u32) == ERR_CSV_SYNTAX
+    let (es, ns, ls, bs, _) = copy_err(ctx)
+    assert es == ERR_CSV_SYNTAX && ns == 2u32 && ls == 2u64 && bs == 6u64
+
+    let bad_rag: [u8] = "a,b\n1,2\n3\n"
+    assert bw_dataset_from_csv(ctx, bad_rag, 15u32, 44u32) == ERR_CSV_RAGGED
+    let (er, nr, lr, exp_c, act_c) = copy_err(ctx)
+    assert er == ERR_CSV_RAGGED && nr == 3u32 && lr == 3u64 && exp_c == 2u64 && act_c == 1u64
+
+    let bad_cell: [u8] = "a,b\n1,2\n3,text\n"
+    assert bw_dataset_from_csv(ctx, bad_cell, 15u32, 44u32) == ERR_CSV_CELL
+    let (ec, nc, lc, cc, _) = copy_err(ctx)
+    assert ec == ERR_CSV_CELL && nc == 2u32 && lc == 3u64 && cc == 1u64
+
+    // Numeric CSV with fractional value in class/group column -> NonIntegerCell { line: 3, col: 1 }
+    let frac_csv: [u8] = "x,cls,grp\n1.5,0,10\n2.5,1.5,10\n3.5,1,20\n"
+    assert bw_dataset_from_csv(ctx, frac_csv, 15u32, 44u32) == STATUS_OK
+    let ds_f = read_u64_le(copy_res(ctx), 0u64)
+    assert bw_dataset_extract_int_col(ctx, ds_f, 1u32) == ERR_NON_INTEGER_CELL
+    let (ei, ni, li, ci, _) = copy_err(ctx)
+    assert ei == ERR_NON_INTEGER_CELL && ni == 2u32 && li == 3u64 && ci == 1u64
+
+    // Value outside +/-2^53 (9007199254740994.0 = 2^53 + 2) -> NonIntegerCell { line: 4, col: 2 }
+    assert bw_dataset_set_cell(ctx, ds_f, 2u32, 2u32, 9007199254740994.0) == STATUS_OK
+    assert bw_dataset_cv(ctx, ds_f, 2u32, -1i32, 2i32, 2u32, 0u32, 0u64) == ERR_NON_INTEGER_CELL
+    let (ei2, ni2, li2, ci2, _) = copy_err(ctx)
+    assert ei2 == ERR_NON_INTEGER_CELL && ni2 == 2u32 && li2 == 4u64 && ci2 == 2u64
+    assert bw_dataset_free(ctx, ds_f) == STATUS_OK
+
+    // Blank line skipped in CSV still reports exact physical 1-based line number (line 4, not 3)
+    let blank_csv: [u8] = "x,cls\n\n1,0\n2,1.5\n"
+    assert bw_dataset_from_csv(ctx, blank_csv, 15u32, 44u32) == STATUS_OK
+    let ds_b = read_u64_le(copy_res(ctx), 0u64)
+    assert bw_dataset_extract_int_col(ctx, ds_b, 1u32) == ERR_NON_INTEGER_CELL
+    let (eib, nib, lib, cib, _) = copy_err(ctx)
+    assert eib == ERR_NON_INTEGER_CELL && nib == 2u32 && lib == 4u64 && cib == 1u64
+    assert bw_dataset_free(ctx, ds_b) == STATUS_OK
+
+    // Valid grouped CSV -> dataset_cv with KFold vs GroupKFold
+    let ok_csv: [u8] = "x,y,cls,grp\n1,2,0,10\n2,4,0,20\n3,6,1,10\n4,8,1,20\n"
+    assert bw_dataset_from_csv(ctx, ok_csv, 15u32, 44u32) == STATUS_OK
+    let ds_ok = read_u64_le(copy_res(ctx), 0u64)
+    assert bw_dataset_correlate(ctx, ds_ok, 0u32, 1u32, 1u32) == STATUS_OK
+    let corr = copy_res(ctx)
+    assert (read_f64_le(corr, 0u64) - 1.0).abs() < 1e-12
+    assert (read_f64_le(corr, 8u64) - 1.0).abs() < 1e-12
+    assert read_u32_le(corr, 16u64) == 4u32
+
+    assert bw_dataset_col_summary(ctx, ds_ok, 0u32, 0u32, 4u32) == STATUS_OK
+    let csum = copy_res(ctx)
+    assert read_u32_le(csum, 0u64) == 4u32 && read_u32_le(csum, 4u64) == 4u32
+    assert read_f64_le(csum, 8u64) == 2.5
+
+    // KFold(2) leaks both groups (total_leaked_val = 4); GroupKFold(2) leaks 0
+    assert bw_dataset_cv(ctx, ds_ok, 0u32, 2i32, 3i32, 2u32, 0u32, 0u64) == STATUS_OK
+    let kf_res = copy_res(ctx)
+    assert read_u32_le(kf_res, 16u64) == 2u32  // n_leaked_groups == 2
+    assert read_u64_le(kf_res, 24u64) == 4u64  // total_leaked_val == 4
+
+    assert bw_dataset_cv(ctx, ds_ok, 2u32, 2i32, 3i32, 2u32, 0u32, 0u64) == STATUS_OK
+    let gkf_res = copy_res(ctx)
+    assert read_u32_le(gkf_res, 16u64) == 0u32 // n_leaked_groups == 0
+    assert read_u64_le(gkf_res, 24u64) == 0u64 // total_leaked_val == 0
+
+    // Input limits and bad options fail cleanly
+    assert bw_histogram(ctx, [1.0, 2.0], 65537u32) == ERR_LIMIT_EXCEEDED
+    let (el, nl, lim, act, _) = copy_err(ctx)
+    assert el == ERR_LIMIT_EXCEEDED && nl == 2u32 && lim == MAX_HISTOGRAM_BINS && act == 65537u64
+    assert bw_dataset_from_csv(ctx, ok_csv, 16u32, 44u32) == ERR_BAD_OPTION
+    assert bw_dataset_cv(ctx, ds_ok, 0u32, -2i32, -1i32, 2u32, 0u32, 0u64) == ERR_BAD_OPTION
+    assert bw_describe(ctx, [1.0, 2.0, 3.0], 0u32, []) == STATUS_OK
+    let desc0 = copy_res(ctx)
+    assert desc0.len() == 32u64 && read_f64_le(desc0, 0u64) == 2.0 && read_u32_le(desc0, 24u64) == 0u32
+
+    assert bw_dataset_free(ctx, ds_ok) == STATUS_OK
+    assert bw_ctx_free(ctx) == STATUS_OK
+}

@@ -1,0 +1,1230 @@
+namespace blearn.wasm
+
+// Context-based freestanding WASM ABI for `blearn` (Phase 2 Step B).
+//
+// Design invariants:
+// - Zero mutable globals: every call takes an explicit `ctx: u64` handle created by `bw_ctx_new()`.
+// - Zero `unsafe`: results and errors live in `ctx.result` / `ctx.error` and are copied out via
+//   `bw_result_copy(ctx, mut dst)` and `bw_error_copy(ctx, mut dst)`.
+// - Resident datasets live in Blood's generation-tagged `std.hot` table (`try_box_new`,
+//   `try_with_box`, `try_with_box_mut`, `try_box_drop`), so stale or wrong-type handles return
+//   `ERR_INVALID_HANDLE` cleanly without trapping.
+// - No FMA changes and no regression/ROC exports in Step B.
+
+/// Per-worker WASM call context holding reusable output/error byte buffers and live dataset count.
+pub struct WasmContext {
+    pub result: Vec<u8>
+    pub error: Vec<u8>
+    pub live_datasets: u64
+}
+
+/// Resident numeric dataset stored in `std.hot` so interactive edits avoid re-uploading the table.
+pub struct Dataset {
+    pub data: blearn.core.Matrix
+    pub headers: Vec<str>
+    /// 1-based line number of row 0 (`2` for CSV with header, `1` for headerless CSV or raw matrix).
+    pub first_data_line: u64
+    /// Optional 1-based physical line number per row (populated only when blank lines or
+    /// multi-line quoted fields shift row lines away from `first_data_line + r`).
+    pub row_lines: Vec<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn check_limit(actual: u64, limit: u64) fails { WasmError } {
+    if actual > limit {
+        fail .LimitExceeded { limit, actual }
+    }
+}
+
+priv fn checked_matrix_bounds(rows: u64, cols: u64) -> u64 fails { WasmError } {
+    if rows == 0u64 || cols == 0u64 {
+        fail .Core(.Empty)
+    }
+    check_limit(rows, MAX_ROWS)?
+    check_limit(cols, MAX_COLS)?
+    let total = try {
+        blearn.core.checked_size(rows, cols)?
+    } catch {
+        ce => fail .Core(ce)
+    }
+    check_limit(total, MAX_ELEMENTS)?
+    total
+}
+
+priv fn parse_header_blob(blob: [u8], cols: u64) -> Vec<str> fails { WasmError } {
+    let headers = Vec.with_capacity<str>(cols)
+    if blob.len() == 0u64 {
+        for c in 0u64..cols {
+            headers.push("c${c}")
+        }
+        return headers
+    }
+    let start: u64 = 0u64
+    let col: u64 = 0u64
+    let n = blob.len()
+    for i in 0u64..(n + 1u64) {
+        if i == n || blob[i] == 0u8 {
+            if col >= cols {
+                fail .Core(.Shape { expected: cols, actual: col + 1u64 })
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(blob[start..i])
+            let name = try {
+                b.into_str()?
+            } catch {
+                _ => fail .Core(.CsvCell { line: 1u64, col })
+            }
+            headers.push(name)
+            col += 1u64
+            start = i + 1u64
+        }
+    }
+    if col != cols {
+        fail .Core(.Shape { expected: cols, actual: col })
+    }
+    headers
+}
+
+priv fn extract_column_f64(ds: Dataset, col: u64) -> Vec<f64> fails { WasmError } {
+    let cols = ds.data.cols
+    if col >= cols {
+        fail .Core(.IndexOutOfBounds { index: col, len: cols })
+    }
+    let rows = ds.data.rows
+    let out = Vec.with_capacity<f64>(rows)
+    for r in 0u64..rows {
+        out.push(ds.data.data[r * cols + col])
+    }
+    out
+}
+
+priv fn dataset_row_line(ds: Dataset, r: u64) -> u64 {
+    if r < ds.row_lines.len() {
+        ds.row_lines[r]
+    } else {
+        ds.first_data_line + r
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn is_blank_csv_row(spans: [csv.FieldSpan], bytes: [u8]) -> bool {
+    if spans.len() == 0u64 {
+        return true
+    }
+    if spans.len() != 1u64 {
+        return false
+    }
+    let sp = spans[0u64]
+    if !(sp.quoting is .Plain) {
+        return false
+    }
+    for b in sp.slice(bytes) {
+        if !is_ws_byte(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn map_csv_err(e: csv.Error) -> WasmError {
+    match e {
+        .UnclosedQuote { line, offset } => WasmError.Core(.CsvSyntax { line, byte_offset: offset })
+        .BareQuote { line, offset } => WasmError.Core(.CsvSyntax { line, byte_offset: offset })
+        .TrailingAfterQuote { line, offset } => WasmError.Core(.CsvSyntax { line, byte_offset: offset })
+        .FieldTooLarge { line, offset } => WasmError.Core(.CsvSyntax { line, byte_offset: offset })
+        .TooManyFields { line, offset } => WasmError.Core(.CsvSyntax { line, byte_offset: offset })
+    }
+}
+
+/// Compute exact 1-based physical line numbers for each data row of a valid CSV when blank
+/// lines or multi-line quoted headers shift line numbers away from `first_data_line + r`.
+priv fn collect_csv_row_lines(
+    bytes: [u8],
+    opts: blearn.core.CsvOptions,
+    rows: u64,
+    first_data_line: u64,
+) -> Vec<u64> fails { WasmError } {
+    let base = csv.Options.rfc4180()
+    let copts = csv.Options { delimiter: opts.delimiter, strict_quotes: opts.strict_quotes, ..base }
+    let cur = csv.Cursor.new(csv.bom_len(bytes), 1u64)
+    let spans = Vec.new<csv.FieldSpan>()
+    let lines = Vec.with_capacity<u64>(rows)
+    let cur_line: u64 = 1u64
+    let shifted = false
+
+    if opts.has_header {
+        spans.clear()
+        let first = try { cur.next_row(bytes, copts, mut spans)? } catch { e => fail map_csv_err(e) }
+        let .Some(hdr) = first else { return Vec.new<u64>() }
+        cur_line = hdr.line
+    }
+    loop {
+        spans.clear()
+        let next = try { cur.next_row(bytes, copts, mut spans)? } catch { e => fail map_csv_err(e) }
+        let .Some(row) = next else { break }
+        if opts.skip_blank_lines && is_blank_csv_row(spans, bytes) {
+            cur_line = row.line
+            continue
+        }
+        let idx = lines.len()
+        if cur_line != first_data_line + idx {
+            shifted = true
+        }
+        lines.push(cur_line)
+        cur_line = row.line
+    }
+    if shifted && lines.len() == rows {
+        lines
+    } else {
+        Vec.new<u64>()
+    }
+}
+
+/// Extract column `col` as `i64`, verifying every entry is a finite whole number within `+/-2^53`.
+priv fn extract_column_int_checked(ds: Dataset, col: u64) -> Vec<i64> fails { WasmError } {
+    let cols = ds.data.cols
+    if col >= cols {
+        fail .Core(.IndexOutOfBounds { index: col, len: cols })
+    }
+    let rows = ds.data.rows
+    let out = Vec.with_capacity<i64>(rows)
+    for r in 0u64..rows {
+        let v = ds.data.data[r * cols + col]
+        if !v.is_finite() || v.trunc() != v || v.abs() > MAX_SAFE_INT_F64 {
+            fail .NonIntegerCell { line: dataset_row_line(ds, r), col }
+        }
+        out.push(v.to_i64())
+    }
+    out
+}
+
+priv fn encode_headers_bytes(headers: [str]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_u32_le(mut out, headers.len().to_u32())
+    for h in headers {
+        push_str_lp(mut out, h)
+    }
+    out
+}
+
+priv fn encode_dataset_meta(mut out: Vec<u8>, handle: u64, rows: u64, cols: u64, hdr_bytes: [u8]) {
+    push_u64_le(mut out, handle)
+    push_u32_le(mut out, rows.to_u32())
+    push_u32_le(mut out, cols.to_u32())
+    push_bytes_slice(mut out, hdr_bytes)
+}
+
+priv fn encode_cv_summary_payload(mut out: Vec<u8>, s: blearn.viz.CvFoldSummary) {
+    // 6 x u32 header = 24 bytes (8-byte aligned), followed by all 8-byte arrays, then u8 tail.
+    push_u32_le(mut out, s.n_splits.to_u32())
+    push_u32_le(mut out, s.n_samples.to_u32())
+    push_u32_le(mut out, s.classes.len().to_u32())
+    push_u32_le(mut out, s.n_groups.to_u32())
+    push_u32_le(mut out, s.leaked_groups.len().to_u32())
+    push_u32_le(mut out, s.sample_is_leaked.len().to_u32())
+    push_u64_le(mut out, s.total_leaked_val_samples)
+    push_u64_slice(mut out, s.train_counts)
+    push_u64_slice(mut out, s.val_counts)
+    push_i64_slice(mut out, s.classes)
+    push_u64_slice(mut out, s.class_totals)
+    push_u64_slice(mut out, s.fold_class_counts)
+    push_i64_slice(mut out, s.leaked_groups)
+    push_u64_slice(mut out, s.leaked_val_samples_per_fold)
+    push_bytes_slice(mut out, s.sample_is_leaked)
+}
+
+priv fn run_split_strategy(
+    strategy: u32,
+    n_samples: u64,
+    ints: [i64],
+    n_splits: u64,
+    shuffle: bool,
+    seed: u64,
+) -> blearn.split.FoldAssignment fails { WasmError } {
+    try {
+        if strategy == 0u32 {
+            blearn.split.KFold { n_splits, shuffle, seed }.assign(n_samples)?
+        } else if strategy == 1u32 {
+            blearn.split.StratifiedKFold { n_splits, shuffle, seed }.assign(ints)?
+        } else if strategy == 2u32 {
+            blearn.split.GroupKFold { n_splits, shuffle, seed }.assign(ints)?
+        } else if strategy == 3u32 {
+            blearn.split.LeaveOneGroupOut {}.assign(ints)?
+        } else {
+            fail blearn.core.Error.BadOption
+        }
+    } catch {
+        ce => fail .Core(ce)
+    }
+}
+
+priv fn finalize_ctx(mut c: WasmContext, status: Result<(), WasmError>) -> u32 {
+    match status {
+        .Ok(_) => {
+            c.error.clear()
+            STATUS_OK
+        }
+        .Err(e) => {
+            c.result.clear()
+            record_wasm_error(mut c.error, e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Context Lifecycle & Buffer Copy Protocol (Zero Globals, Zero Unsafe)
+// ---------------------------------------------------------------------------
+
+/// Return the binary ABI version (`1`).
+@export("bw_abi_version")
+pub fn bw_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Allocate a new call context handle (`0` if the `std.hot` slot table is full).
+@export("bw_ctx_new")
+pub fn bw_ctx_new() -> u64 {
+    let ctx = WasmContext {
+        result: Vec.new<u8>(),
+        error: Vec.new<u8>(),
+        live_datasets: 0u64,
+    }
+    match std.hot.try_box_new<WasmContext>(move ctx) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+}
+
+/// Destroy a call context handle and invalidate its generation (`0` = ok, `100` = invalid handle).
+@export("bw_ctx_free")
+pub fn bw_ctx_free(ctx: u64) -> u32 {
+    if std.hot.try_box_drop<WasmContext>(ctx) {
+        STATUS_OK
+    } else {
+        ERR_INVALID_HANDLE
+    }
+}
+
+/// Write context diagnostics `[live_datasets: u64, result_len: u64]` into `ctx.result`.
+@export("bw_ctx_stats")
+pub fn bw_ctx_stats(ctx: u64) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        let prev_len = c.result.len()
+        c.result.clear()
+        c.error.clear()
+        push_u64_le(mut c.result, c.live_datasets)
+        push_u64_le(mut c.result, prev_len)
+        STATUS_OK
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+priv fn impl_result_len(ctx: u64) -> u32 {
+    let opt = std.hot.try_with_box<WasmContext, u32>(ctx, |c| c.result.len().to_u32())
+    match opt {
+        .Some(n) => n
+        .None => 0u32
+    }
+}
+
+priv fn impl_result_copy(ctx: u64, mut dst: [u8]) -> u32 {
+    let opt = std.hot.try_with_box<WasmContext, u32>(ctx, |c| {
+        let n = c.result.len()
+        if dst.len() < n {
+            return COPY_FAILED
+        }
+        for i in 0u64..n {
+            dst[i] = c.result[i]
+        }
+        n.to_u32()
+    })
+    match opt {
+        .Some(n) => n
+        .None => COPY_FAILED
+    }
+}
+
+priv fn impl_error_len(ctx: u64) -> u32 {
+    let opt = std.hot.try_with_box<WasmContext, u32>(ctx, |c| c.error.len().to_u32())
+    match opt {
+        .Some(n) => n
+        .None => 0u32
+    }
+}
+
+priv fn impl_error_copy(ctx: u64, mut dst: [u8]) -> u32 {
+    let opt = std.hot.try_with_box<WasmContext, u32>(ctx, |c| {
+        let n = c.error.len()
+        if dst.len() < n {
+            return COPY_FAILED
+        }
+        for i in 0u64..n {
+            dst[i] = c.error[i]
+        }
+        n.to_u32()
+    })
+    match opt {
+        .Some(n) => n
+        .None => COPY_FAILED
+    }
+}
+
+/// Byte length of the last successful result stored in `ctx` (`0` if invalid handle or empty).
+@export("bw_result_len")
+pub fn bw_result_len(ctx: u64) -> u32 {
+    impl_result_len(ctx)
+}
+
+/// Copy `ctx.result` into caller-allocated `dst`, returning bytes copied or `0xFFFFFFFF` on failure.
+@export("bw_result_copy")
+pub fn bw_result_copy(ctx: u64, mut dst: [u8]) -> u32 {
+    impl_result_copy(ctx, mut dst)
+}
+
+/// Byte length of the last error record stored in `ctx` (`0` if invalid handle or no error).
+@export("bw_error_len")
+pub fn bw_error_len(ctx: u64) -> u32 {
+    impl_error_len(ctx)
+}
+
+/// Copy `ctx.error` into caller-allocated `dst`, returning bytes copied or `0xFFFFFFFF` on failure.
+@export("bw_error_copy")
+pub fn bw_error_copy(ctx: u64, mut dst: [u8]) -> u32 {
+    impl_error_copy(ctx, mut dst)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Resident Dataset Handles (Load, Inspect, Mutate Atomically, Free)
+// ---------------------------------------------------------------------------
+
+/// Parse numeric CSV/TSV bytes into a resident `Dataset` handle.
+///
+/// `flags`: bit 0 = `has_header`, bit 1 = `trim_whitespace`, bit 2 = `strict_quotes`, bit 3 = `skip_blank_lines`.
+@export("bw_dataset_from_csv")
+pub fn bw_dataset_from_csv(ctx: u64, bytes: [u8], flags: u32, delimiter: u32) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(bytes.len(), MAX_CSV_BYTES)?
+            if flags > 15u32 || delimiter == 0u32 || delimiter > 127u32 {
+                fail WasmError.Core(.BadOption)
+            }
+            let has_header = (flags & 1u32) != 0u32
+            let opts = blearn.core.CsvOptions {
+                has_header,
+                delimiter: delimiter.to_u8(),
+                trim_whitespace: (flags & 2u32) != 0u32,
+                strict_quotes: (flags & 4u32) != 0u32,
+                skip_blank_lines: (flags & 8u32) != 0u32,
+            }
+            let tbl = try {
+                blearn.core.parse_csv_bytes(bytes, opts)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            let rows = tbl.data.rows
+            let cols = tbl.data.cols
+            let _ = checked_matrix_bounds(rows, cols)?
+            let headers = if tbl.headers.len() == cols {
+                tbl.headers
+            } else {
+                let def = Vec.with_capacity<str>(cols)
+                for col in 0u64..cols {
+                    def.push("c${col}")
+                }
+                def
+            }
+            let hdr_bytes = encode_headers_bytes(headers)
+            let first_line = if has_header { 2u64 } else { 1u64 }
+            let row_lines = collect_csv_row_lines(bytes, opts, rows, first_line)?
+            let ds = Dataset {
+                data: move tbl.data,
+                headers: move headers,
+                first_data_line: first_line,
+                row_lines: move row_lines,
+            }
+            let handle = match std.hot.try_box_new<Dataset>(move ds) {
+                .Ok(h) => h
+                .Err(_) => fail WasmError.HandleTableFull
+            }
+            c.live_datasets += 1u64
+            encode_dataset_meta(mut c.result, handle, rows, cols, hdr_bytes)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Store a dense row-major finite `f64` matrix (`rows x cols`) in a resident `Dataset` handle.
+///
+/// `header_blob` is either empty (default `"c0", ...`) or NUL-separated UTF-8 column names.
+@export("bw_dataset_from_matrix")
+pub fn bw_dataset_from_matrix(
+    ctx: u64,
+    data: [f64],
+    rows: u32,
+    cols: u32,
+    header_blob: [u8],
+) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let r64 = rows.to_u64()
+            let c64 = cols.to_u64()
+            let expected = checked_matrix_bounds(r64, c64)?
+            if data.len() != expected {
+                fail WasmError.Core(.Shape { expected, actual: data.len() })
+            }
+            try {
+                blearn.core.check_finite_slice(data)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            let headers = parse_header_blob(header_blob, c64)?
+            let mat = try {
+                blearn.core.Matrix.from_slice(r64, c64, data)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            let hdr_bytes = encode_headers_bytes(headers)
+            let ds = Dataset {
+                data: move mat,
+                headers: move headers,
+                first_data_line: 1u64,
+                row_lines: Vec.new<u64>(),
+            }
+            let handle = match std.hot.try_box_new<Dataset>(move ds) {
+                .Ok(h) => h
+                .Err(_) => fail WasmError.HandleTableFull
+            }
+            c.live_datasets += 1u64
+            encode_dataset_meta(mut c.result, handle, r64, c64, hdr_bytes)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Free a resident `Dataset` handle and advance its slot generation (`ERR_INVALID_HANDLE` on stale/double free).
+@export("bw_dataset_free")
+pub fn bw_dataset_free(ctx: u64, handle: u64) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            if !std.hot.try_box_drop<Dataset>(handle) {
+                fail WasmError.InvalidHandle { handle }
+            }
+            if c.live_datasets > 0u64 {
+                c.live_datasets -= 1u64
+            }
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Mutate a single cell `(row, col)` in a resident `Dataset`. Fails cleanly with zero mutation on bad input.
+@export("bw_dataset_set_cell")
+pub fn bw_dataset_set_cell(ctx: u64, handle: u64, row: u32, col: u32, value: f64) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let r64 = row.to_u64()
+            let c64 = col.to_u64()
+            let inner = std.hot.try_with_box_mut<Dataset, Result<(), WasmError>>(handle, |mut ds| {
+                try {
+                    if r64 >= ds.data.rows {
+                        fail WasmError.Core(.IndexOutOfBounds { index: r64, len: ds.data.rows })
+                    }
+                    if c64 >= ds.data.cols {
+                        fail WasmError.Core(.IndexOutOfBounds { index: c64, len: ds.data.cols })
+                    }
+                    let flat = r64 * ds.data.cols + c64
+                    if !value.is_finite() {
+                        fail WasmError.Core(.NonFinite { index: flat })
+                    }
+                    ds.data.data[flat] = value
+                }
+            })
+            match inner {
+                .Some(.Ok(_)) => {}
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Append one finite row of length `cols` to a resident `Dataset`. Leaves dataset unchanged on any error.
+@export("bw_dataset_add_row")
+pub fn bw_dataset_add_row(ctx: u64, handle: u64, values: [f64]) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let inner = std.hot.try_with_box_mut<Dataset, Result<(u64, u64), WasmError>>(handle, |mut ds| {
+                try {
+                    let cols = ds.data.cols
+                    if values.len() != cols {
+                        fail WasmError.Core(.Shape { expected: cols, actual: values.len() })
+                    }
+                    let new_rows = ds.data.rows + 1u64
+                    let _ = checked_matrix_bounds(new_rows, cols)?
+                    try {
+                        blearn.core.check_finite_slice(values)?
+                    } catch {
+                        ce => fail WasmError.Core(ce)
+                    }
+                    for v in values {
+                        ds.data.data.push(v)
+                    }
+                    if ds.row_lines.len() > 0u64 {
+                        let next_line = ds.row_lines[ds.row_lines.len() - 1u64] + 1u64
+                        ds.row_lines.push(next_line)
+                    }
+                    ds.data.rows = new_rows
+                    (new_rows, cols)
+                }
+            })
+            let (new_rows, cols) = match inner {
+                .Some(.Ok(dims)) => dims
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            push_u32_le(mut c.result, new_rows.to_u32())
+            push_u32_le(mut c.result, cols.to_u32())
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Remove row `row` from a resident `Dataset`. Rejects removing the sole remaining row (`Empty`)
+/// or out-of-bounds indices without modifying the dataset.
+@export("bw_dataset_remove_row")
+pub fn bw_dataset_remove_row(ctx: u64, handle: u64, row: u32) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let r64 = row.to_u64()
+            let inner = std.hot.try_with_box_mut<Dataset, Result<(u64, u64), WasmError>>(handle, |mut ds| {
+                try {
+                    let rows = ds.data.rows
+                    let cols = ds.data.cols
+                    if r64 >= rows {
+                        fail WasmError.Core(.IndexOutOfBounds { index: r64, len: rows })
+                    }
+                    if rows <= 1u64 {
+                        fail WasmError.Core(.Empty)
+                    }
+                    let del_start = r64 * cols
+                    let total = ds.data.data.len()
+                    let move_end = total - cols
+                    for i in del_start..move_end {
+                        ds.data.data[i] = ds.data.data[i + cols]
+                    }
+                    for _ in 0u64..cols {
+                        let _ = ds.data.data.pop() ?? 0.0
+                    }
+                    if ds.row_lines.len() == rows {
+                        for i in r64..(rows - 1u64) {
+                            ds.row_lines[i] = ds.row_lines[i + 1u64]
+                        }
+                        let _ = ds.row_lines.pop() ?? 0u64
+                    }
+                    ds.data.rows = rows - 1u64
+                    (ds.data.rows, cols)
+                }
+            })
+            let (new_rows, cols) = match inner {
+                .Some(.Ok(dims)) => dims
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            push_u32_le(mut c.result, new_rows.to_u32())
+            push_u32_le(mut c.result, cols.to_u32())
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Read one column `col` as `f64[rows]` from a resident `Dataset`.
+@export("bw_dataset_get_col")
+pub fn bw_dataset_get_col(ctx: u64, handle: u64, col: u32) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let inner = std.hot.try_with_box<Dataset, Result<Vec<f64>, WasmError>>(handle, |ds| {
+                try { extract_column_f64(ds, col.to_u64())? }
+            })
+            let col_vec = match inner {
+                .Some(.Ok(v)) => v
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            push_u32_le(mut c.result, col_vec.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_f64_slice(mut c.result, col_vec)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Extract column `col` as `i64[rows]`, requiring whole numbers within `+/-2^53` (exact `(line, col)` error).
+@export("bw_dataset_extract_int_col")
+pub fn bw_dataset_extract_int_col(ctx: u64, handle: u64, col: u32) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let inner = std.hot.try_with_box<Dataset, Result<Vec<i64>, WasmError>>(handle, |ds| {
+                try { extract_column_int_checked(ds, col.to_u64())? }
+            })
+            let ints = match inner {
+                .Some(.Ok(v)) => v
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            push_u32_le(mut c.result, ints.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_i64_slice(mut c.result, ints)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Compute `col_means_and_vars` directly on a resident `Dataset`.
+@export("bw_dataset_col_stats")
+pub fn bw_dataset_col_stats(ctx: u64, handle: u64, ddof: u32) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let inner = std.hot.try_with_box<Dataset, Result<(Vec<f64>, Vec<f64>), WasmError>>(handle, |ds| {
+                try {
+                    try {
+                        blearn.core.col_means_and_vars(ds.data.view(), ddof.to_u64())?
+                    } catch {
+                        ce => fail WasmError.Core(ce)
+                    }
+                }
+            })
+            let (means, vars) = match inner {
+                .Some(.Ok(mv)) => mv
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            push_u32_le(mut c.result, means.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_f64_slice(mut c.result, means)
+            push_f64_slice(mut c.result, vars)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Direct & Dataset-Resident Stats, Viz, Correlation, and CV Splitters
+// ---------------------------------------------------------------------------
+
+/// Compute `mean`, `variance`, `std_dev`, and requested `quantiles` on `[f64]`.
+@export("bw_describe")
+pub fn bw_describe(ctx: u64, xs: [f64], ddof: u32, qs: [f64]) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(xs.len(), MAX_ELEMENTS)?
+            check_limit(qs.len(), MAX_QUANTILES)?
+            let (mu, vr, sd, qv) = try {
+                let mu = blearn.core.mean(xs)?
+                let vr = blearn.core.variance(xs, ddof.to_u64())?
+                let sd = blearn.core.std_dev(xs, ddof.to_u64())?
+                let qv = blearn.core.quantiles(xs, qs)?
+                (mu, vr, sd, move qv)
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_f64_le(mut c.result, mu)
+            push_f64_le(mut c.result, vr)
+            push_f64_le(mut c.result, sd)
+            push_u32_le(mut c.result, qv.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_f64_slice(mut c.result, qv)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Compute `blearn.viz.histogram(xs, n_bins)` on `[f64]`.
+@export("bw_histogram")
+pub fn bw_histogram(ctx: u64, xs: [f64], n_bins: u32) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(xs.len(), MAX_ELEMENTS)?
+            check_limit(n_bins.to_u64(), MAX_HISTOGRAM_BINS)?
+            let h = try {
+                blearn.viz.histogram(xs, n_bins.to_u64())?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_u32_le(mut c.result, h.counts.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_u64_slice(mut c.result, h.counts)
+            push_f64_slice(mut c.result, h.edges)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Compute `blearn.viz.boxplot_summary(xs)` on `[f64]`.
+@export("bw_boxplot")
+pub fn bw_boxplot(ctx: u64, xs: [f64]) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(xs.len(), MAX_ELEMENTS)?
+            let bp = try {
+                blearn.viz.boxplot_summary(xs)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_f64_le(mut c.result, bp.min)
+            push_f64_le(mut c.result, bp.q1)
+            push_f64_le(mut c.result, bp.median)
+            push_f64_le(mut c.result, bp.q3)
+            push_f64_le(mut c.result, bp.max)
+            push_f64_le(mut c.result, bp.iqr)
+            push_f64_le(mut c.result, bp.lower_whisker)
+            push_f64_le(mut c.result, bp.upper_whisker)
+            push_u32_le(mut c.result, bp.outlier_indices.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_u64_slice(mut c.result, bp.outlier_indices)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Compute `blearn.metrics.pearsonr(x, y)`.
+@export("bw_pearsonr")
+pub fn bw_pearsonr(ctx: u64, x: [f64], y: [f64]) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(x.len(), MAX_ELEMENTS)?
+            check_limit(y.len(), MAX_ELEMENTS)?
+            let r = try {
+                blearn.metrics.pearsonr(x, y)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_f64_le(mut c.result, r)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Compute `blearn.metrics.spearmanr(x, y)`.
+@export("bw_spearmanr")
+pub fn bw_spearmanr(ctx: u64, x: [f64], y: [f64]) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(x.len(), MAX_ELEMENTS)?
+            check_limit(y.len(), MAX_ELEMENTS)?
+            let rho = try {
+                blearn.metrics.spearmanr(x, y)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_f64_le(mut c.result, rho)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Compute `blearn.core.rankdata_average(xs)`.
+@export("bw_rankdata")
+pub fn bw_rankdata(ctx: u64, xs: [f64]) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(xs.len(), MAX_ELEMENTS)?
+            let rk = try {
+                blearn.core.rankdata_average(xs)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_u32_le(mut c.result, rk.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_f64_slice(mut c.result, rk)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// One-shot column summary on a resident `Dataset`: mean, var, std, boxplot, and histogram.
+@export("bw_dataset_col_summary")
+pub fn bw_dataset_col_summary(ctx: u64, handle: u64, col: u32, ddof: u32, n_bins: u32) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(n_bins.to_u64(), MAX_HISTOGRAM_BINS)?
+            let inner = std.hot.try_with_box<Dataset, Result<Vec<f64>, WasmError>>(handle, |ds| {
+                try { extract_column_f64(ds, col.to_u64())? }
+            })
+            let xs = match inner {
+                .Some(.Ok(v)) => v
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            let (mu, vr, sd, bp, h) = try {
+                let mu = blearn.core.mean(xs)?
+                let vr = blearn.core.variance(xs, ddof.to_u64())?
+                let sd = blearn.core.std_dev(xs, ddof.to_u64())?
+                let bp = blearn.viz.boxplot_summary(xs)?
+                let h = blearn.viz.histogram(xs, n_bins.to_u64())?
+                (mu, vr, sd, move bp, move h)
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_u32_le(mut c.result, xs.len().to_u32())
+            push_u32_le(mut c.result, h.counts.len().to_u32())
+            push_f64_le(mut c.result, mu)
+            push_f64_le(mut c.result, vr)
+            push_f64_le(mut c.result, sd)
+            push_f64_le(mut c.result, bp.min)
+            push_f64_le(mut c.result, bp.q1)
+            push_f64_le(mut c.result, bp.median)
+            push_f64_le(mut c.result, bp.q3)
+            push_f64_le(mut c.result, bp.max)
+            push_f64_le(mut c.result, bp.iqr)
+            push_f64_le(mut c.result, bp.lower_whisker)
+            push_f64_le(mut c.result, bp.upper_whisker)
+            push_u32_le(mut c.result, bp.outlier_indices.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_u64_slice(mut c.result, h.counts)
+            push_f64_slice(mut c.result, h.edges)
+            push_u64_slice(mut c.result, bp.outlier_indices)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Compute Pearson and Spearman correlations (plus optional ranks) on two columns of a resident `Dataset`.
+@export("bw_dataset_correlate")
+pub fn bw_dataset_correlate(
+    ctx: u64,
+    handle: u64,
+    col_x: u32,
+    col_y: u32,
+    include_ranks: u32,
+) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let inner = std.hot.try_with_box<Dataset, Result<(Vec<f64>, Vec<f64>), WasmError>>(handle, |ds| {
+                try {
+                    let x = extract_column_f64(ds, col_x.to_u64())?
+                    let y = extract_column_f64(ds, col_y.to_u64())?
+                    (move x, move y)
+                }
+            })
+            let (x, y) = match inner {
+                .Some(.Ok(xy)) => xy
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            let (pr, sr, rx, ry) = try {
+                let pr = blearn.metrics.pearsonr(x, y)?
+                let sr = blearn.metrics.spearmanr(x, y)?
+                if include_ranks != 0u32 {
+                    let rx = blearn.core.rankdata_average(x)?
+                    let ry = blearn.core.rankdata_average(y)?
+                    (pr, sr, move rx, move ry)
+                } else {
+                    (pr, sr, Vec.new<f64>(), Vec.new<f64>())
+                }
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            push_f64_le(mut c.result, pr)
+            push_f64_le(mut c.result, sr)
+            push_u32_le(mut c.result, rx.len().to_u32())
+            push_u32_le(mut c.result, 0u32)
+            push_f64_slice(mut c.result, rx)
+            push_f64_slice(mut c.result, ry)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Run a CV splitter (`0=KFold`, `1=StratifiedKFold`, `2=GroupKFold`, `3=LeaveOneGroupOut`)
+/// and return `[n_splits: u32, n_samples: u32, fold_counts: u64[n_splits], fold_of: u32[n_samples]]`.
+@export("bw_split_assign")
+pub fn bw_split_assign(
+    ctx: u64,
+    strategy: u32,
+    n_samples: u32,
+    ints: [i64],
+    n_splits: u32,
+    shuffle: u32,
+    seed: u64,
+) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            let n_eff = if strategy == 0u32 { n_samples.to_u64() } else { ints.len() }
+            check_limit(n_eff, MAX_ROWS)?
+            let assign = run_split_strategy(
+                strategy,
+                n_samples.to_u64(),
+                ints,
+                n_splits.to_u64(),
+                shuffle != 0u32,
+                seed,
+            )?
+            push_u32_le(mut c.result, assign.n_splits.to_u32())
+            push_u32_le(mut c.result, assign.fold_of.len().to_u32())
+            push_u64_slice(mut c.result, assign.fold_counts)
+            push_u32_slice(mut c.result, assign.fold_of)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Summarize a fold assignment with optional class labels (`flags & 1`) and groups (`flags & 2`).
+@export("bw_cv_summary")
+pub fn bw_cv_summary(
+    ctx: u64,
+    fold_of: [u32],
+    n_splits: u32,
+    flags: u32,
+    labels: [i64],
+    groups: [i64],
+) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            check_limit(fold_of.len(), MAX_ROWS)?
+            check_limit(labels.len(), MAX_ROWS)?
+            check_limit(groups.len(), MAX_ROWS)?
+            if flags > 3u32 {
+                fail WasmError.Core(.BadOption)
+            }
+            let has_l = (flags & 1u32) != 0u32
+            let has_g = (flags & 2u32) != 0u32
+            let lab_opt: Option<[i64]> = if has_l { .Some(labels) } else { .None }
+            let grp_opt: Option<[i64]> = if has_g { .Some(groups) } else { .None }
+            let summary = try {
+                blearn.viz.cv_fold_summary(fold_of, n_splits.to_u64(), lab_opt, grp_opt)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            encode_cv_summary_payload(mut c.result, summary)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Split and summarize directly on a resident `Dataset`, validating optional `label_col` (`>= 0`)
+/// and `group_col` (`>= 0`) as whole numbers in `+/-2^53` with exact `(line, col)` errors.
+///
+/// Output payload: `CvFoldSummary` layout followed immediately by `fold_of: u32[n_samples]`
+/// (padded to 4-byte alignment after `sample_is_leaked: u8[n_samples]`).
+@export("bw_dataset_cv")
+pub fn bw_dataset_cv(
+    ctx: u64,
+    handle: u64,
+    strategy: u32,
+    label_col: i32,
+    group_col: i32,
+    n_splits: u32,
+    shuffle: u32,
+    seed: u64,
+) -> u32 {
+    let opt = std.hot.try_with_box_mut<WasmContext, u32>(ctx, |mut c| {
+        c.result.clear()
+        let st = try {
+            if label_col < -1i32 || group_col < -1i32 {
+                fail WasmError.Core(.BadOption)
+            }
+            let inner = std.hot.try_with_box<Dataset, Result<(u64, Vec<i64>, Vec<i64>), WasmError>>(handle, |ds| {
+                try {
+                    let n = ds.data.rows
+                    let labs = if label_col >= 0i32 {
+                        extract_column_int_checked(ds, label_col.to_u64())?
+                    } else {
+                        Vec.new<i64>()
+                    }
+                    let grps = if group_col >= 0i32 {
+                        extract_column_int_checked(ds, group_col.to_u64())?
+                    } else {
+                        Vec.new<i64>()
+                    }
+                    (n, move labs, move grps)
+                }
+            })
+            let (n, labs, grps) = match inner {
+                .Some(.Ok(t)) => t
+                .Some(.Err(e)) => fail e
+                .None => fail WasmError.InvalidHandle { handle }
+            }
+            let has_l = label_col >= 0i32
+            let has_g = group_col >= 0i32
+            let assign = if strategy == 0u32 {
+                run_split_strategy(0u32, n, [], n_splits.to_u64(), shuffle != 0u32, seed)?
+            } else if strategy == 1u32 {
+                if !has_l {
+                    fail WasmError.Core(.BadOption)
+                }
+                run_split_strategy(1u32, n, labs, n_splits.to_u64(), shuffle != 0u32, seed)?
+            } else if strategy == 2u32 || strategy == 3u32 {
+                if !has_g {
+                    fail WasmError.Core(.BadOption)
+                }
+                run_split_strategy(strategy, n, grps, n_splits.to_u64(), shuffle != 0u32, seed)?
+            } else {
+                fail WasmError.Core(.BadOption)
+            }
+            let lab_opt: Option<[i64]> = if has_l { .Some(labs) } else { .None }
+            let grp_opt: Option<[i64]> = if has_g { .Some(grps) } else { .None }
+            let summary = try {
+                blearn.viz.cv_fold_summary(assign.fold_of, assign.n_splits, lab_opt, grp_opt)?
+            } catch {
+                ce => fail WasmError.Core(ce)
+            }
+            encode_cv_summary_payload(mut c.result, summary)
+            // Pad to 4-byte boundary before appending `fold_of: u32[n]`.
+            while (c.result.len() & 3u64) != 0u64 {
+                c.result.push(0u8)
+            }
+            push_u32_slice(mut c.result, assign.fold_of)
+        }
+        finalize_ctx(mut c, st)
+    })
+    match opt {
+        .Some(code) => code
+        .None => ERR_INVALID_HANDLE
+    }
+}
+
+/// Keep-alive anchor ensuring every `bw_*` `@export` symbol stays rooted in the `cdylib`.
+@export("bw_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x424C_5731u32 {
+        let ctx = bw_ctx_new()
+        let buf = Vec.filled<u8>(64u64, 0u8)
+        let f2: [f64; 2] = [1.0, 2.0]
+        let i2: [i64; 2] = [0i64, 1i64]
+        let u2: [u32; 2] = [0u32, 1u32]
+        let csv_b: [u8; 8] = [97u8, 10u8, 49u8, 10u8, 50u8, 10u8, 51u8, 10u8]
+        let _ = bw_abi_version()
+        let _ = bw_ctx_stats(ctx)
+        let _ = bw_result_len(ctx)
+        let _ = bw_result_copy(ctx, mut buf)
+        let _ = bw_error_len(ctx)
+        let _ = bw_error_copy(ctx, mut buf)
+        let _ = bw_dataset_from_csv(ctx, csv_b, 15u32, 44u32)
+        let _ = bw_dataset_from_matrix(ctx, f2, 2u32, 1u32, [])
+        let _ = bw_dataset_set_cell(ctx, 0u64, 0u32, 0u32, 1.0)
+        let _ = bw_dataset_add_row(ctx, 0u64, f2)
+        let _ = bw_dataset_remove_row(ctx, 0u64, 0u32)
+        let _ = bw_dataset_get_col(ctx, 0u64, 0u32)
+        let _ = bw_dataset_extract_int_col(ctx, 0u64, 0u32)
+        let _ = bw_dataset_col_stats(ctx, 0u64, 0u32)
+        let _ = bw_dataset_col_summary(ctx, 0u64, 0u32, 0u32, 4u32)
+        let _ = bw_dataset_correlate(ctx, 0u64, 0u32, 0u32, 0u32)
+        let _ = bw_dataset_cv(ctx, 0u64, 0u32, -1i32, -1i32, 2u32, 0u32, 0u64)
+        let _ = bw_dataset_free(ctx, 0u64)
+        let _ = bw_describe(ctx, f2, 0u32, [0.5])
+        let _ = bw_histogram(ctx, f2, 2u32)
+        let _ = bw_boxplot(ctx, f2)
+        let _ = bw_pearsonr(ctx, f2, f2)
+        let _ = bw_spearmanr(ctx, f2, f2)
+        let _ = bw_rankdata(ctx, f2)
+        let _ = bw_split_assign(ctx, 0u32, 2u32, i2, 2u32, 0u32, 0u64)
+        let _ = bw_cv_summary(ctx, u2, 2u32, 0u32, i2, i2)
+        let _ = bw_ctx_free(ctx)
+    }
+    ABI_VERSION
+}

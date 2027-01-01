@@ -1,0 +1,144 @@
+namespace blearn.wasm
+
+// Pure-Blood little-endian binary encoding helpers and structured error records (zero unsafe).
+
+pub const ABI_VERSION: u32 = 1u32
+
+// Conservative input limits to reject oversized requests cleanly before wasm32 OOM traps.
+pub const MAX_ELEMENTS: u64 = 10_000_000u64
+pub const MAX_ROWS: u64 = 2_000_000u64
+pub const MAX_COLS: u64 = 10_000u64
+pub const MAX_CSV_BYTES: u64 = 67_108_864u64
+pub const MAX_HISTOGRAM_BINS: u64 = 65_536u64
+pub const MAX_QUANTILES: u64 = 4_096u64
+pub const MAX_SAFE_INT_F64: f64 = 9007199254740992.0
+
+// Structured status / error codes returned by all fallible `bw_*` functions.
+pub const STATUS_OK: u32 = 0u32
+pub const ERR_EMPTY: u32 = 1u32
+pub const ERR_SHAPE: u32 = 2u32
+pub const ERR_DIMENSION_OVERFLOW: u32 = 3u32
+pub const ERR_NON_FINITE: u32 = 4u32
+pub const ERR_INDEX_OUT_OF_BOUNDS: u32 = 5u32
+pub const ERR_BAD_OPTION: u32 = 6u32
+pub const ERR_SINGULAR: u32 = 7u32
+pub const ERR_NOT_CONVERGED: u32 = 8u32
+pub const ERR_CSV_SYNTAX: u32 = 9u32
+pub const ERR_CSV_RAGGED: u32 = 10u32
+pub const ERR_CSV_CELL: u32 = 11u32
+pub const ERR_INVALID_HANDLE: u32 = 100u32
+pub const ERR_HANDLE_TABLE_FULL: u32 = 101u32
+pub const ERR_LIMIT_EXCEEDED: u32 = 102u32
+pub const ERR_NON_INTEGER_CELL: u32 = 103u32
+
+pub const COPY_FAILED: u32 = 0xFFFF_FFFFu32
+
+/// Internal ABI error wrapping `blearn.core.Error` plus WASM bridge / handle / limit errors.
+@derive(Copy, Eq, Show)
+pub enum WasmError {
+    Core(blearn.core.Error)
+    InvalidHandle { handle: u64 }
+    HandleTableFull
+    LimitExceeded { limit: u64, actual: u64 }
+    NonIntegerCell { line: u64, col: u64 }
+}
+
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xFFu64).to_u8())
+    buf.push(((v >> 8u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 16u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 24u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 32u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 40u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 48u64) & 0xFFu64).to_u8())
+    buf.push(((v >> 56u64) & 0xFFu64).to_u8())
+}
+
+priv fn push_i64_le(mut buf: Vec<u8>, v: i64) {
+    push_u64_le(mut buf, v.to_u64())
+}
+
+priv fn push_f64_le(mut buf: Vec<u8>, v: f64) {
+    push_u64_le(mut buf, v.to_bits())
+}
+
+priv fn push_f64_slice(mut buf: Vec<u8>, xs: [f64]) {
+    for v in xs {
+        push_f64_le(mut buf, v)
+    }
+}
+
+priv fn push_u64_slice(mut buf: Vec<u8>, xs: [u64]) {
+    for v in xs {
+        push_u64_le(mut buf, v)
+    }
+}
+
+priv fn push_i64_slice(mut buf: Vec<u8>, xs: [i64]) {
+    for v in xs {
+        push_i64_le(mut buf, v)
+    }
+}
+
+priv fn push_u32_slice(mut buf: Vec<u8>, xs: [u32]) {
+    for v in xs {
+        push_u32_le(mut buf, v)
+    }
+}
+
+priv fn push_bytes_slice(mut buf: Vec<u8>, xs: [u8]) {
+    for b in xs {
+        buf.push(b)
+    }
+}
+
+priv fn push_str_lp(mut buf: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    push_u32_le(mut buf, bs.len().to_u32())
+    push_bytes_slice(mut buf, bs)
+}
+
+/// Write a fixed 32-byte little-endian error record `[code: u32, count: u32, f0: u64, f1: u64, f2: u64]`
+/// into `err_buf` and return the non-zero status code.
+priv fn write_error_record(mut err_buf: Vec<u8>, code: u32, count: u32, f0: u64, f1: u64, f2: u64) -> u32 {
+    err_buf.clear()
+    push_u32_le(mut err_buf, code)
+    push_u32_le(mut err_buf, count)
+    push_u64_le(mut err_buf, f0)
+    push_u64_le(mut err_buf, f1)
+    push_u64_le(mut err_buf, f2)
+    code
+}
+
+priv fn record_core_error(mut err_buf: Vec<u8>, e: blearn.core.Error) -> u32 {
+    match e {
+        .Empty => write_error_record(mut err_buf, ERR_EMPTY, 0u32, 0u64, 0u64, 0u64)
+        .Shape { expected, actual } => write_error_record(mut err_buf, ERR_SHAPE, 2u32, expected, actual, 0u64)
+        .DimensionOverflow => write_error_record(mut err_buf, ERR_DIMENSION_OVERFLOW, 0u32, 0u64, 0u64, 0u64)
+        .NonFinite { index } => write_error_record(mut err_buf, ERR_NON_FINITE, 1u32, index, 0u64, 0u64)
+        .IndexOutOfBounds { index, len } => write_error_record(mut err_buf, ERR_INDEX_OUT_OF_BOUNDS, 2u32, index, len, 0u64)
+        .BadOption => write_error_record(mut err_buf, ERR_BAD_OPTION, 0u32, 0u64, 0u64, 0u64)
+        .Singular => write_error_record(mut err_buf, ERR_SINGULAR, 0u32, 0u64, 0u64, 0u64)
+        .NotConverged { iterations } => write_error_record(mut err_buf, ERR_NOT_CONVERGED, 1u32, iterations, 0u64, 0u64)
+        .CsvSyntax { line, byte_offset } => write_error_record(mut err_buf, ERR_CSV_SYNTAX, 2u32, line, byte_offset, 0u64)
+        .CsvRagged { line, expected_cols, actual_cols } => write_error_record(mut err_buf, ERR_CSV_RAGGED, 3u32, line, expected_cols, actual_cols)
+        .CsvCell { line, col } => write_error_record(mut err_buf, ERR_CSV_CELL, 2u32, line, col, 0u64)
+    }
+}
+
+priv fn record_wasm_error(mut err_buf: Vec<u8>, e: WasmError) -> u32 {
+    match e {
+        .Core(ce) => record_core_error(mut err_buf, ce)
+        .InvalidHandle { handle } => write_error_record(mut err_buf, ERR_INVALID_HANDLE, 1u32, handle, 0u64, 0u64)
+        .HandleTableFull => write_error_record(mut err_buf, ERR_HANDLE_TABLE_FULL, 0u32, 0u64, 0u64, 0u64)
+        .LimitExceeded { limit, actual } => write_error_record(mut err_buf, ERR_LIMIT_EXCEEDED, 2u32, limit, actual, 0u64)
+        .NonIntegerCell { line, col } => write_error_record(mut err_buf, ERR_NON_INTEGER_CELL, 2u32, line, col, 0u64)
+    }
+}
